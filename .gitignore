@@ -1,0 +1,9 @@
+# model weights and downloaded model files (fetch with `hf download`)
+model/
+# generated data blob and build artifacts
+build/
+bench/corpus_*.txt
+src/lfm-tok
+src/lfm-tok-avx2
+src/lfm-tok-scalar
+src/lfm-tok-asan
