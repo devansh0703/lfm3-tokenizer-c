@@ -50,6 +50,28 @@ Both sides are the **native core only** - the Rust column comes from
 `bench/rust_ref` (Rust `tokenizers` crate, no Python), the C column from
 `lfm-tok bench` (in-process).
 
+### On the HF tokbench corpora
+
+`huggingface/tokbench-corpora` is the corpus set behind HuggingFace's own
+tokenizer benchmark. 400 KB per corpus (weighted total over 24 corpora):
+
+| Corpus group | C | Rust core | Speedup |
+|---|---|---|---|
+| english | 139.7 MB/s | 3.45 MB/s | 40.4x |
+| chat templates (chatml/deepseek/llama3/mistral) | 103-174 MB/s | 3.6-3.9 MB/s | 28-46x |
+| math-latex | 135.5 MB/s | 3.35 MB/s | 40.5x |
+| code (agentic-swe) | 135.6 MB/s | 3.71 MB/s | 36.6x |
+| non-Latin scripts (hindi/tamil/bengali) | 142-154 MB/s | 4.0-4.1 MB/s | 35-37x |
+| right-to-left (arabic/hebrew) | 66-69 MB/s | 3.5-4.1 MB/s | 17-19x |
+| CJK (chinese/japanese/korean) | 31-42 MB/s | 3.5-4.7 MB/s | 6.6-11.8x |
+| added-token corpora | 31-293 MB/s | 2.8-6.2 MB/s | 11-47x |
+| **weighted total (24 corpora)** | **74.8 MB/s (55.2 ns/tok)** | **3.91 MB/s (1054.7 ns/tok)** | **19.1x** |
+
+Full per-corpus table: `bench/tokbench_results.txt`.
+Reproduce: `python3 tests/bench_tokbench.py`.
+
+### On local corpora
+
 | Corpus | Rust core | C core | Speedup |
 |---|---|---|---|
 | corpus_english (35 KB) | 8.2 MB/s (553 ns/tok) | 202.2 MB/s (22.5 ns/tok) | 24.7x |
@@ -57,9 +79,8 @@ Both sides are the **native core only** - the Rust column comes from
 | corpus_mixed (92 KB) | 6.1 MB/s (580 ns/tok) | 122.7 MB/s (28.8 ns/tok) | 20.1x |
 | corpus_1mb (1.1 MB) | 6.3 MB/s (563 ns/tok) | 128.8 MB/s (27.4 ns/tok) | 20.4x |
 
-Median of 9 runs after a warmup. The code corpus is the worst case for the C
-implementation because it has many short pieces and few repeated words, so the
-word cache helps less.
+Median of 9 runs after a warmup. Worst cases are CJK scripts (multi-byte
+codepoints need per-codepoint classification) and code with many short pieces.
 
 AVX2 is required for the fast path; a scalar SSE2 build still works and is
 ~2 ns/token slower.
