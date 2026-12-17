@@ -5,14 +5,16 @@ Feeds strings to `lfm-tok batch` over the binary protocol and compares
 both the produced ids and the pre-tokenizer piece strings.
 """
 import json
+import os
 import random
 import struct
 import subprocess
 import sys
 import unicodedata
 
-BIN = '/home/devansh/tokenizer/src/lfm-tok'
-MODEL = '/home/devansh/tokenizer/model/tokenizer.json'
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.environ.get('LFM_TOK_BIN', os.path.join(ROOT, 'build', 'lfm-tok'))
+MODEL = os.environ.get('LFM_MODEL', os.path.join(ROOT, 'model', 'tokenizer.json'))
 MAX_FAIL_SHOW = 10
 
 
@@ -64,10 +66,10 @@ def main():
               "1.5", "1,000,000", "-42", "3.14159e10"]
 
     # 2. real files
-    for path in ['/home/devansh/tokenizer/model/chat_template.jinja',
+    for path in [os.path.join(ROOT, 'model', 'chat_template.jinja'),
                  '/usr/share/common-licenses/GPL-3',
-                 '/home/devansh/tokenizer/gen_tables.py',
-                 '/home/devansh/tokenizer/src/lfm_tok.c']:
+                 os.path.join(ROOT, 'gen_tables.py'),
+                 os.path.join(ROOT, 'src', 'lfm_tok.c')]:
         with open(path, encoding='utf-8', errors='replace') as f:
             cases.append(f.read())
 

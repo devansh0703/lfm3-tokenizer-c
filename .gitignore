@@ -2,7 +2,8 @@
 model/
 # generated data blob and build artifacts
 build/
-bench/corpus_*.txt
+# large generated benchmark corpus (regenerate by repeating bench/corpus_mixed.txt)
+bench/corpus_1mb.txt
 src/lfm-tok
 src/lfm-tok-avx2
 src/lfm-tok-scalar

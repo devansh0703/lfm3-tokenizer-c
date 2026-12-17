@@ -1,0 +1,2377 @@
+{{- bos_token -}}
+{%- set preserve_thinking = preserve_thinking | default(false) -%}
+{%- set enable_thinking = enable_thinking | default(true) -%}
+
+{%- macro render_value(v) -%}
+    {%- if v is string -%}
+        {{- v -}}
+    {%- elif v is boolean -%}
+        {{- "true" if v else "false" -}}
+    {%- elif v is none -%}
+        {{- "null" -}}
+    {%- elif v is mapping or (v is sequence and v is not string) -%}
+        {{- v | tojson -}}
+    {%- else -%}
+        {{- v -}}
+    {%- endif -%}
+{%- endmacro -%}
+
+{%- macro parse_content(content) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content is mapping and content.get("type") == "image" -%}
+        {{- "<|vision_start|><|image|><|vision_end|>" -}}
+    {%- elif content is mapping and content.get("type") == "video" -%}
+        {{- "<|vision_start|><|video|><|vision_end|>" -}}
+    {%- elif content is mapping and content.get("type") == "text" -%}
+        {{- (content.get("text") or "") | string -}}
+    {%- elif content is mapping -%}
+        {{- content | tojson -}}
+    {%- elif content is iterable -%}
+        {%- set _ns = namespace(result="") -%}
+        {%- for item in content -%}
+            {%- if item is string -%}
+                {%- set _ns.result = _ns.result + item -%}
+            {%- elif item is mapping and item.get("type") == "image" -%}
+                {%- set _ns.result = _ns.result + "<|vision_start|><|image|><|vision_end|>" -%}
+            {%- elif item is mapping and item.get("type") == "video" -%}
+                {%- set _ns.result = _ns.result + "<|vision_start|><|video|><|vision_end|>" -%}
+            {%- elif item is mapping and item.get("type") == "text" -%}
+                {%- set _ns.result = _ns.result + ((item.get("text") or "") | string) -%}
+            {%- else -%}
+                {%- set _ns.result = _ns.result + (item | tojson) -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {{- _ns.result -}}
+    {%- elif content is not none -%}
+        {{- content | tojson -}}
+    {%- endif -%}
+{%- endmacro -%}
+
+{%- macro render_tool_calls(tool_calls) -%}
+    {%- for tool_call in tool_calls -%}
+        {%- if not loop.first -%}{{- "\n\n" -}}{%- endif -%}
+        {%- set func = tool_call["function"] if "function" in tool_call else tool_call -%}
+        {%- set func_args = func.get("arguments") -%}
+        {%- if func_args is string and (func_args | trim) not in ["", "{}", "null"] -%}
+            {{- raise_exception("Tool call arguments must be a mapping, got a JSON-encoded string: parse arguments with json.loads() before applying the chat template") -}}
+        {%- endif -%}
+        {{- "<tool_call>\n<function=" + func["name"] + ">\n" -}}
+        {%- if func_args is mapping -%}
+            {%- for arg_name, arg_value in func_args.items() -%}
+                {{- "<parameter=" + arg_name + ">\n" + render_value(arg_value) + "\n</parameter>\n" -}}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- "</function>\n</tool_call>" -}}
+    {%- endfor -%}
+{%- endmacro -%}
+
+{%- macro tool_to_json(tool) -%}
+    {%- set fn = tool.function if tool.function is defined else tool -%}
+    {%- set ns_t = namespace(first=true) -%}
+    {{- "{" -}}
+    {%- for k, v in fn.items() -%}
+        {%- if k != "defer_loading" -%}
+            {%- if not ns_t.first -%}{{- ", " -}}{%- endif -%}
+            {%- set ns_t.first = false -%}
+            {{- k | tojson -}}{{- ": " -}}{{- v | tojson -}}
+        {%- endif -%}
+    {%- endfor -%}
+    {{- "}" -}}
+{%- endmacro -%}
+
+{%- macro is_tool_reference(item) -%}
+    {{- "1" if item is mapping and item.get("type") == "tool_reference" else "" -}}
+{%- endmacro -%}
+
+{%- macro referenced_tool_to_json(name) -%}
+    {%- set _ns = namespace(found=none) -%}
+    {%- for tool in tools or [] -%}
+        {%- set fn = tool.function if tool.function is defined else tool -%}
+        {%- if fn.name == name -%}
+            {%- set _ns.found = fn -%}
+        {%- endif -%}
+    {%- endfor -%}
+    {%- if _ns.found is none -%}
+        {{- raise_exception("Tool reference '" + name | string + "' not found in available tools. Every tool referenced by a tool_reference must be in `tools` on every request.") -}}
+    {%- endif -%}
+    {{- tool_to_json(_ns.found) -}}
+{%- endmacro -%}
+
+{%- macro render_tool_response(content) -%}
+    {%- if content is string and "<tool_response>" in content -%}
+        {{- content -}}
+    {%- else -%}
+    {{- "<tool_response>\n" -}}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content is mapping -%}
+        {{- parse_content(content) -}}
+    {%- elif content is iterable -%}
+        {%- for item in content -%}
+            {%- if not loop.first -%}{{- "\n" -}}{%- endif -%}
+            {%- if is_tool_reference(item) -%}
+                {%- if loop.first or not is_tool_reference(loop.previtem) -%}
+                    {{- "<additional_tools>\n" -}}
+                {%- endif -%}
+                {{- referenced_tool_to_json(item.name) -}}
+                {%- if loop.last or not is_tool_reference(loop.nextitem) -%}
+                    {{- "\n</additional_tools>" -}}
+                {%- endif -%}
+            {%- elif item is mapping and item.result is defined and item.result is mapping and item.result.tools is defined -%}
+                {{- "<additional_tools>\n" -}}
+                {%- set _tl = item.result.tools -%}
+                {%- if _tl is string -%}
+                    {{- _tl -}}
+                {%- elif _tl is mapping -%}
+                    {{- tool_to_json(_tl) -}}
+                {%- else -%}
+                    {%- for t in _tl -%}
+                        {%- if not loop.first -%}{{- "\n" -}}{%- endif -%}
+                        {{- tool_to_json(t) -}}
+                    {%- endfor -%}
+                {%- endif -%}
+                {{- "\n</additional_tools>" -}}
+            {%- else -%}
+                {{- parse_content(item) -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- elif content is not none -%}
+        {{- content | tojson -}}
+    {%- endif -%}
+    {{- "\n</tool_response>" -}}
+    {%- endif -%}
+{%- endmacro -%}
+
+{%- set ns = namespace(system_prompt="", last_user_index=-1) -%}
+{%- if messages and messages[0]["role"] == "system" -%}
+    {%- if messages[0].get("content") -%}
+        {%- set ns.system_prompt = parse_content(messages[0]["content"]) -%}
+    {%- endif -%}
+    {%- set messages = messages[1:] -%}
+{%- endif -%}
+{%- if tools -%}
+    {%- set tools_ns = namespace(lines=[]) -%}
+    {%- for tool in tools -%}
+        {%- set fn = tool.function if tool.function is defined else tool -%}
+        {%- set _dyn = (fn.defer_loading is defined and fn.defer_loading) or (tool.defer_loading is defined and tool.defer_loading) -%}
+        {%- if not _dyn -%}
+            {%- set tools_ns.lines = tools_ns.lines + [tool_to_json(fn)] -%}
+        {%- endif -%}
+    {%- endfor -%}
+    {%- if tools_ns.lines -%}
+        {%- set ns.system_prompt = ns.system_prompt + ("\n\n" if ns.system_prompt else "") + "<tools>\n" + (tools_ns.lines | join("\n")) + "\n</tools>" -%}
+    {%- endif -%}
+{%- endif -%}
+{%- if ns.system_prompt -%}
+    {{- "<|im_start|>system\n" + ns.system_prompt + "<|im_end|>\n" -}}
+{%- endif -%}
+{%- for message in messages -%}
+    {%- if message["role"] == "user" -%}
+        {%- set ns.last_user_index = loop.index0 -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- set carry = namespace(pending=[]) -%}
+{%- for message in messages -%}
+    {%- set _next = messages[loop.index0 + 1] if not loop.last else none -%}
+    {%- set _merge = message.role == "tool" and not message.get("additional_tools")
+        and _next is not none and _next.role == "tool" and not _next.get("additional_tools")
+        and message.get("tool_call_id") and _next.get("tool_call_id") == message.get("tool_call_id") -%}
+    {%- set _items = [] -%}
+    {%- if message.role == "tool" and not message.get("additional_tools") -%}
+        {%- set _c = message.get("content") -%}
+        {%- if _c is string -%}
+            {%- set _items = [{"type": "text", "text": _c}] if _c else [] -%}
+        {%- elif _c is mapping -%}
+            {%- set _items = [_c] -%}
+        {%- elif _c is iterable -%}
+            {%- set _items = _c | list -%}
+        {%- elif _c is not none -%}
+            {%- set _items = [_c] -%}
+        {%- endif -%}
+    {%- endif -%}
+    {%- if _merge -%}
+        {%- set carry.pending = carry.pending + _items -%}
+    {%- else -%}
+    {{- "<|im_start|>" + message.role + "\n" -}}
+    {%- if message.role == "assistant" -%}
+        {%- generation -%}
+        {%- set thinking = message.thinking if message.thinking is defined else message.reasoning if message.reasoning is defined else message.reasoning_content -%}
+        {%- set keep_thinking = preserve_thinking or loop.index0 > ns.last_user_index -%}
+        {%- if thinking is defined and keep_thinking -%}
+            {{- "<think>" + (thinking or "") + "</think>" -}}
+        {%- elif keep_thinking and "</think>" not in (message.get("content") if message.get("content") is string else "") -%}
+            {{- "<think></think>" -}}
+        {%- endif -%}
+        {%- set _cfm_tag = "CONTINUE_FINAL_MESSAGE_TAG " -%}
+        {%- set _has_cfm = false -%}
+        {%- set content = "" -%}
+        {%- if message.get("content") -%}
+            {%- set content = parse_content(message.content) -%}
+        {%- endif -%}
+        {%- if not keep_thinking -%}
+            {%- if "</think>" in content -%}
+                {%- set content = content.split("</think>")[-1] | trim -%}
+            {%- endif -%}
+            {%- set content = "<think></think>" + content -%}
+        {%- endif -%}
+        {%- if content.endswith(_cfm_tag) -%}
+            {%- set _has_cfm = true -%}
+            {%- set _trunc_len = (content | length) - (_cfm_tag | length) -%}
+            {%- set content = content[:_trunc_len] -%}
+        {%- endif -%}
+        {{- content -}}
+        {%- if message.tool_calls -%}
+            {{- render_tool_calls(message.tool_calls) -}}
+        {%- endif -%}
+        {%- if _has_cfm -%}
+            {{- _cfm_tag -}}
+        {%- endif -%}
+        {{- "<|im_end|>\n" -}}
+        {%- endgeneration -%}
+    {%- elif message.role == "tool" -%}
+        {%- if message.get("additional_tools") -%}
+            {%- set _at = message["additional_tools"] -%}
+            {%- if _at is mapping or (_at is sequence and _at is not string) -%}
+                {%- set _src = _at -%}
+            {%- else -%}
+                {%- set _src = message.get("content") -%}
+            {%- endif -%}
+            {%- if _src is string and "<tool_response>" in _src -%}
+                {{- _src -}}
+            {%- elif _src is string and "<additional_tools>" in _src -%}
+                {{- "<tool_response>\n" + _src + "\n</tool_response>" -}}
+            {%- elif _src -%}
+                {{- "<tool_response>\n<additional_tools>\n" -}}
+                {%- if _src is string -%}
+                    {{- _src -}}
+                {%- elif _src is mapping -%}
+                    {{- tool_to_json(_src) -}}
+                {%- else -%}
+                    {%- for t in _src -%}
+                        {%- if not loop.first -%}{{- "\n" -}}{%- endif -%}
+                        {{- tool_to_json(t) -}}
+                    {%- endfor -%}
+                {%- endif -%}
+                {{- "\n</additional_tools>\n</tool_response>" -}}
+            {%- endif -%}
+        {%- elif carry.pending -%}
+            {{- render_tool_response(carry.pending + _items) -}}
+            {%- set carry.pending = [] -%}
+        {%- else -%}
+            {{- render_tool_response("" if message.get("content") is none else message.get("content")) -}}
+        {%- endif -%}
+        {{- "<|im_end|>\n" -}}
+    {%- else %}
+        {%- if message.get("content") -%}
+            {{- parse_content(message["content"]) -}}
+        {%- endif -%}
+        {{- "<|im_end|>\n" -}}
+    {%- endif %}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- "<|im_start|>assistant\n" -}}
+    {%- if enable_thinking -%}
+        {{- "<think>" -}}
+    {%- else -%}
+        {{- "<think></think>" -}}
+    {%- endif -%}
+{%- endif -%}
+                    GNU GENERAL PUBLIC LICENSE
+                       Version 3, 29 June 2007
+
+ Copyright (C) 2007 Free Software Foundation, Inc. <https://fsf.org/>
+ Everyone is permitted to copy and distribute verbatim copies
+ of this license document, but changing it is not allowed.
+
+                            Preamble
+
+  The GNU General Public License is a free, copyleft license for
+software and other kinds of works.
+
+  The licenses for most software and other practical works are designed
+to take away your freedom to share and change the works.  By contrast,
+the GNU General Public License is intended to guarantee your freedom to
+share and change all versions of a program--to make sure it remains free
+software for all its users.  We, the Free Software Foundation, use the
+GNU General Public License for most of our software; it applies also to
+any other work released this way by its authors.  You can apply it to
+your programs, too.
+
+  When we speak of free software, we are referring to freedom, not
+price.  Our General Public Licenses are designed to make sure that you
+have the freedom to distribute copies of free software (and charge for
+them if you wish), that you receive source code or can get it if you
+want it, that you can change the software or use pieces of it in new
+free programs, and that you know you can do these things.
+
+  To protect your rights, we need to prevent others from denying you
+these rights or asking you to surrender the rights.  Therefore, you have
+certain responsibilities if you distribute copies of the software, or if
+you modify it: responsibilities to respect the freedom of others.
+
+  For example, if you distribute copies of such a program, whether
+gratis or for a fee, you must pass on to the recipients the same
+freedoms that you received.  You must make sure that they, too, receive
+or can get the source code.  And you must show them these terms so they
+know their rights.
+
+  Developers that use the GNU GPL protect your rights with two steps:
+(1) assert copyright on the software, and (2) offer you this License
+giving you legal permission to copy, distribute and/or modify it.
+
+  For the developers' and authors' protection, the GPL clearly explains
+that there is no warranty for this free software.  For both users' and
+authors' sake, the GPL requires that modified versions be marked as
+changed, so that their problems will not be attributed erroneously to
+authors of previous versions.
+
+  Some devices are designed to deny users access to install or run
+modified versions of the software inside them, although the manufacturer
+can do so.  This is fundamentally incompatible with the aim of
+protecting users' freedom to change the software.  The systematic
+pattern of such abuse occurs in the area of products for individuals to
+use, which is precisely where it is most unacceptable.  Therefore, we
+have designed this version of the GPL to prohibit the practice for those
+products.  If such problems arise substantially in other domains, we
+stand ready to extend this provision to those domains in future versions
+of the GPL, as needed to protect the freedom of users.
+
+  Finally, every program is threatened constantly by software patents.
+States should not allow patents to restrict development and use of
+software on general-purpose computers, but in those that do, we wish to
+avoid the special danger that patents applied to a free program could
+make it effectively proprietary.  To prevent this, the GPL assures that
+patents cannot be used to render the program non-free.
+
+  The precise terms and conditions for copying, distribution and
+modification follow.
+
+                       TERMS AND CONDITIONS
+
+  0. Definitions.
+
+  "This License" refers to version 3 of the GNU General Public License.
+
+  "Copyright" also means copyright-like laws that apply to other kinds of
+works, such as semiconductor masks.
+
+  "The Program" refers to any copyrightable work licensed under this
+License.  Each licensee is addressed as "you".  "Licensees" and
+"recipients" may be individuals or organizations.
+
+  To "modify" a work means to copy from or adapt all or part of the work
+in a fashion requiring copyright permission, other than the making of an
+exact copy.  The resulting work is called a "modified version" of the
+earlier work or a work "based on" the earlier work.
+
+  A "covered work" means either the unmodified Program or a work based
+on the Program.
+
+  To "propagate" a work means to do anything with it that, without
+permission, would make you directly or secondarily liable for
+infringement under applicable copyright law, except executing it on a
+computer or modifying a private copy.  Propagation includes copying,
+distribution (with or without modification), making available to the
+public, and in some countries other activities as well.
+
+  To "convey" a work means any kind of propagation that enables other
+parties to make or receive copies.  Mere interaction with a user through
+a computer network, with no transfer of a copy, is not conveying.
+
+  An interactive user interface displays "Appropriate Legal Notices"
+to the extent that it includes a convenient and prominently visible
+feature that (1) displays an appropriate copyright notice, and (2)
+tells the user that there is no warranty for the work (except to the
+extent that warranties are provided), that licensees may convey the
+work under this License, and how to view a copy of this License.  If
+the interface presents a list of user commands or options, such as a
+menu, a prominent item in the list meets this criterion.
+
+  1. Source Code.
+
+  The "source code" for a work means the preferred form of the work
+for making modifications to it.  "Object code" means any non-source
+form of a work.
+
+  A "Standard Interface" means an interface that either is an official
+standard defined by a recognized standards body, or, in the case of
+interfaces specified for a particular programming language, one that
+is widely used among developers working in that language.
+
+  The "System Libraries" of an executable work include anything, other
+than the work as a whole, that (a) is included in the normal form of
+packaging a Major Component, but which is not part of that Major
+Component, and (b) serves only to enable use of the work with that
+Major Component, or to implement a Standard Interface for which an
+implementation is available to the public in source code form.  A
+"Major Component", in this context, means a major essential component
+(kernel, window system, and so on) of the specific operating system
+(if any) on which the executable work runs, or a compiler used to
+produce the work, or an object code interpreter used to run it.
+
+  The "Corresponding Source" for a work in object code form means all
+the source code needed to generate, install, and (for an executable
+work) run the object code and to modify the work, including scripts to
+control those activities.  However, it does not include the work's
+System Libraries, or general-purpose tools or generally available free
+programs which are used unmodified in performing those activities but
+which are not part of the work.  For example, Corresponding Source
+includes interface definition files associated with source files for
+the work, and the source code for shared libraries and dynamically
+linked subprograms that the work is specifically designed to require,
+such as by intimate data communication or control flow between those
+subprograms and other parts of the work.
+
+  The Corresponding Source need not include anything that users
+can regenerate automatically from other parts of the Corresponding
+Source.
+
+  The Corresponding Source for a work in source code form is that
+same work.
+
+  2. Basic Permissions.
+
+  All rights granted under this License are granted for the term of
+copyright on the Program, and are irrevocable provided the stated
+conditions are met.  This License explicitly affirms your unlimited
+permission to run the unmodified Program.  The output from running a
+covered work is covered by this License only if the output, given its
+content, constitutes a covered work.  This License acknowledges your
+rights of fair use or other equivalent, as provided by copyright law.
+
+  You may make, run and propagate covered works that you do not
+convey, without conditions so long as your license otherwise remains
+in force.  You may convey covered works to others for the sole purpose
+of having them make modifications exclusively for you, or provide you
+with facilities for running those works, provided that you comply with
+the terms of this License in conveying all material for which you do
+not control copyright.  Those thus making or running the covered works
+for you must do so exclusively on your behalf, under your direction
+and control, on terms that prohibit them from making any copies of
+your copyrighted material outside their relationship with you.
+
+  Conveying under any other circumstances is permitted solely under
+the conditions stated below.  Sublicensing is not allowed; section 10
+makes it unnecessary.
+
+  3. Protecting Users' Legal Rights From Anti-Circumvention Law.
+
+  No covered work shall be deemed part of an effective technological
+measure under any applicable law fulfilling obligations under article
+11 of the WIPO copyright treaty adopted on 20 December 1996, or
+similar laws prohibiting or restricting circumvention of such
+measures.
+
+  When you convey a covered work, you waive any legal power to forbid
+circumvention of technological measures to the extent such circumvention
+is effected by exercising rights under this License with respect to
+the covered work, and you disclaim any intention to limit operation or
+modification of the work as a means of enforcing, against the work's
+users, your or third parties' legal rights to forbid circumvention of
+technological measures.
+
+  4. Conveying Verbatim Copies.
+
+  You may convey verbatim copies of the Program's source code as you
+receive it, in any medium, provided that you conspicuously and
+appropriately publish on each copy an appropriate copyright notice;
+keep intact all notices stating that this License and any
+non-permissive terms added in accord with section 7 apply to the code;
+keep intact all notices of the absence of any warranty; and give all
+recipients a copy of this License along with the Program.
+
+  You may charge any price or no price for each copy that you convey,
+and you may offer support or warranty protection for a fee.
+
+  5. Conveying Modified Source Versions.
+
+  You may convey a work based on the Program, or the modifications to
+produce it from the Program, in the form of source code under the
+terms of section 4, provided that you also meet all of these conditions:
+
+    a) The work must carry prominent notices stating that you modified
+    it, and giving a relevant date.
+
+    b) The work must carry prominent notices stating that it is
+    released under this License and any conditions added under section
+    7.  This requirement modifies the requirement in section 4 to
+    "keep intact all notices".
+
+    c) You must license the entire work, as a whole, under this
+    License to anyone who comes into possession of a copy.  This
+    License will therefore apply, along with any applicable section 7
+    additional terms, to the whole of the work, and all its parts,
+    regardless of how they are packaged.  This License gives no
+    permission to license the work in any other way, but it does not
+    invalidate such permission if you have separately received it.
+
+    d) If the work has interactive user interfaces, each must display
+    Appropriate Legal Notices; however, if the Program has interactive
+    interfaces that do not display Appropriate Legal Notices, your
+    work need not make them do so.
+
+  A compilation of a covered work with other separate and independent
+works, which are not by their nature extensions of the covered work,
+and which are not combined with it such as to form a larger program,
+in or on a volume of a storage or distribution medium, is called an
+"aggregate" if the compilation and its resulting copyright are not
+used to limit the access or legal rights of the compilation's users
+beyond what the individual works permit.  Inclusion of a covered work
+in an aggregate does not cause this License to apply to the other
+parts of the aggregate.
+
+  6. Conveying Non-Source Forms.
+
+  You may convey a covered work in object code form under the terms
+of sections 4 and 5, provided that you also convey the
+machine-readable Corresponding Source under the terms of this License,
+in one of these ways:
+
+    a) Convey the object code in, or embodied in, a physical product
+    (including a physical distribution medium), accompanied by the
+    Corresponding Source fixed on a durable physical medium
+    customarily used for software interchange.
+
+    b) Convey the object code in, or embodied in, a physical product
+    (including a physical distribution medium), accompanied by a
+    written offer, valid for at least three years and valid for as
+    long as you offer spare parts or customer support for that product
+    model, to give anyone who possesses the object code either (1) a
+    copy of the Corresponding Source for all the software in the
+    product that is covered by this License, on a durable physical
+    medium customarily used for software interchange, for a price no
+    more than your reasonable cost of physically performing this
+    conveying of source, or (2) access to copy the
+    Corresponding Source from a network server at no charge.
+
+    c) Convey individual copies of the object code with a copy of the
+    written offer to provide the Corresponding Source.  This
+    alternative is allowed only occasionally and noncommercially, and
+    only if you received the object code with such an offer, in accord
+    with subsection 6b.
+
+    d) Convey the object code by offering access from a designated
+    place (gratis or for a charge), and offer equivalent access to the
+    Corresponding Source in the same way through the same place at no
+    further charge.  You need not require recipients to copy the
+    Corresponding Source along with the object code.  If the place to
+    copy the object code is a network server, the Corresponding Source
+    may be on a different server (operated by you or a third party)
+    that supports equivalent copying facilities, provided you maintain
+    clear directions next to the object code saying where to find the
+    Corresponding Source.  Regardless of what server hosts the
+    Corresponding Source, you remain obligated to ensure that it is
+    available for as long as needed to satisfy these requirements.
+
+    e) Convey the object code using peer-to-peer transmission, provided
+    you inform other peers where the object code and Corresponding
+    Source of the work are being offered to the general public at no
+    charge under subsection 6d.
+
+  A separable portion of the object code, whose source code is excluded
+from the Corresponding Source as a System Library, need not be
+included in conveying the object code work.
+
+  A "User Product" is either (1) a "consumer product", which means any
+tangible personal property which is normally used for personal, family,
+or household purposes, or (2) anything designed or sold for incorporation
+into a dwelling.  In determining whether a product is a consumer product,
+doubtful cases shall be resolved in favor of coverage.  For a particular
+product received by a particular user, "normally used" refers to a
+typical or common use of that class of product, regardless of the status
+of the particular user or of the way in which the particular user
+actually uses, or expects or is expected to use, the product.  A product
+is a consumer product regardless of whether the product has substantial
+commercial, industrial or non-consumer uses, unless such uses represent
+the only significant mode of use of the product.
+
+  "Installation Information" for a User Product means any methods,
+procedures, authorization keys, or other information required to install
+and execute modified versions of a covered work in that User Product from
+a modified version of its Corresponding Source.  The information must
+suffice to ensure that the continued functioning of the modified object
+code is in no case prevented or interfered with solely because
+modification has been made.
+
+  If you convey an object code work under this section in, or with, or
+specifically for use in, a User Product, and the conveying occurs as
+part of a transaction in which the right of possession and use of the
+User Product is transferred to the recipient in perpetuity or for a
+fixed term (regardless of how the transaction is characterized), the
+Corresponding Source conveyed under this section must be accompanied
+by the Installation Information.  But this requirement does not apply
+if neither you nor any third party retains the ability to install
+modified object code on the User Product (for example, the work has
+been installed in ROM).
+
+  The requirement to provide Installation Information does not include a
+requirement to continue to provide support service, warranty, or updates
+for a work that has been modified or installed by the recipient, or for
+the User Product in which it has been modified or installed.  Access to a
+network may be denied when the modification itself materially and
+adversely affects the operation of the network or violates the rules and
+protocols for communication across the network.
+
+  Corresponding Source conveyed, and Installation Information provided,
+in accord with this section must be in a format that is publicly
+documented (and with an implementation available to the public in
+source code form), and must require no special password or key for
+unpacking, reading or copying.
+
+  7. Additional Terms.
+
+  "Additional permissions" are terms that supplement the terms of this
+License by making exceptions from one or more of its conditions.
+Additional permissions that are applicable to the entire Program shall
+be treated as though they were included in this License, to the extent
+that they are valid under applicable law.  If additional permissions
+apply only to part of the Program, that part may be used separately
+under those permissions, but the entire Program remains governed by
+this License without regard to the additional permissions.
+
+  When you convey a copy of a covered work, you may at your option
+remove any additional permissions from that copy, or from any part of
+it.  (Additional permissions may be written to require their own
+removal in certain cases when you modify the work.)  You may place
+additional permissions on material, added by you to a covered work,
+for which you have or can give appropriate copyright permission.
+
+  Notwithstanding any other provision of this License, for material you
+add to a covered work, you may (if authorized by the copyright holders of
+that material) supplement the terms of this License with terms:
+
+    a) Disclaiming warranty or limiting liability differently from the
+    terms of sections 15 and 16 of this License; or
+
+    b) Requiring preservation of specified reasonable legal notices or
+    author attributions in that material or in the Appropriate Legal
+    Notices displayed by works containing it; or
+
+    c) Prohibiting misrepresentation of the origin of that material, or
+    requiring that modified versions of such material be marked in
+    reasonable ways as different from the original version; or
+
+    d) Limiting the use for publicity purposes of names of licensors or
+    authors of the material; or
+
+    e) Declining to grant rights under trademark law for use of some
+    trade names, trademarks, or service marks; or
+
+    f) Requiring indemnification of licensors and authors of that
+    material by anyone who conveys the material (or modified versions of
+    it) with contractual assumptions of liability to the recipient, for
+    any liability that these contractual assumptions directly impose on
+    those licensors and authors.
+
+  All other non-permissive additional terms are considered "further
+restrictions" within the meaning of section 10.  If the Program as you
+received it, or any part of it, contains a notice stating that it is
+governed by this License along with a term that is a further
+restriction, you may remove that term.  If a license document contains
+a further restriction but permits relicensing or conveying under this
+License, you may add to a covered work material governed by the terms
+of that license document, provided that the further restriction does
+not survive such relicensing or conveying.
+
+  If you add terms to a covered work in accord with this section, you
+must place, in the relevant source files, a statement of the
+additional terms that apply to those files, or a notice indicating
+where to find the applicable terms.
+
+  Additional terms, permissive or non-permissive, may be stated in the
+form of a separately written license, or stated as exceptions;
+the above requirements apply either way.
+
+  8. Termination.
+
+  You may not propagate or modify a covered work except as expressly
+provided under this License.  Any attempt otherwise to propagate or
+modify it is void, and will automatically terminate your rights under
+this License (including any patent licenses granted under the third
+paragraph of section 11).
+
+  However, if you cease all violation of this License, then your
+license from a particular copyright holder is reinstated (a)
+provisionally, unless and until the copyright holder explicitly and
+finally terminates your license, and (b) permanently, if the copyright
+holder fails to notify you of the violation by some reasonable means
+prior to 60 days after the cessation.
+
+  Moreover, your license from a particular copyright holder is
+reinstated permanently if the copyright holder notifies you of the
+violation by some reasonable means, this is the first time you have
+received notice of violation of this License (for any work) from that
+copyright holder, and you cure the violation prior to 30 days after
+your receipt of the notice.
+
+  Termination of your rights under this section does not terminate the
+licenses of parties who have received copies or rights from you under
+this License.  If your rights have been terminated and not permanently
+reinstated, you do not qualify to receive new licenses for the same
+material under section 10.
+
+  9. Acceptance Not Required for Having Copies.
+
+  You are not required to accept this License in order to receive or
+run a copy of the Program.  Ancillary propagation of a covered work
+occurring solely as a consequence of using peer-to-peer transmission
+to receive a copy likewise does not require acceptance.  However,
+nothing other than this License grants you permission to propagate or
+modify any covered work.  These actions infringe copyright if you do
+not accept this License.  Therefore, by modifying or propagating a
+covered work, you indicate your acceptance of this License to do so.
+
+  10. Automatic Licensing of Downstream Recipients.
+
+  Each time you convey a covered work, the recipient automatically
+receives a license from the original licensors, to run, modify and
+propagate that work, subject to this License.  You are not responsible
+for enforcing compliance by third parties with this License.
+
+  An "entity transaction" is a transaction transferring control of an
+organization, or substantially all assets of one, or subdividing an
+organization, or merging organizations.  If propagation of a covered
+work results from an entity transaction, each party to that
+transaction who receives a copy of the work also receives whatever
+licenses to the work the party's predecessor in interest had or could
+give under the previous paragraph, plus a right to possession of the
+Corresponding Source of the work from the predecessor in interest, if
+the predecessor has it or can get it with reasonable efforts.
+
+  You may not impose any further restrictions on the exercise of the
+rights granted or affirmed under this License.  For example, you may
+not impose a license fee, royalty, or other charge for exercise of
+rights granted under this License, and you may not initiate litigation
+(including a cross-claim or counterclaim in a lawsuit) alleging that
+any patent claim is infringed by making, using, selling, offering for
+sale, or importing the Program or any portion of it.
+
+  11. Patents.
+
+  A "contributor" is a copyright holder who authorizes use under this
+License of the Program or a work on which the Program is based.  The
+work thus licensed is called the contributor's "contributor version".
+
+  A contributor's "essential patent claims" are all patent claims
+owned or controlled by the contributor, whether already acquired or
+hereafter acquired, that would be infringed by some manner, permitted
+by this License, of making, using, or selling its contributor version,
+but do not include claims that would be infringed only as a
+consequence of further modification of the contributor version.  For
+purposes of this definition, "control" includes the right to grant
+patent sublicenses in a manner consistent with the requirements of
+this License.
+
+  Each contributor grants you a non-exclusive, worldwide, royalty-free
+patent license under the contributor's essential patent claims, to
+make, use, sell, offer for sale, import and otherwise run, modify and
+propagate the contents of its contributor version.
+
+  In the following three paragraphs, a "patent license" is any express
+agreement or commitment, however denominated, not to enforce a patent
+(such as an express permission to practice a patent or covenant not to
+sue for patent infringement).  To "grant" such a patent license to a
+party means to make such an agreement or commitment not to enforce a
+patent against the party.
+
+  If you convey a covered work, knowingly relying on a patent license,
+and the Corresponding Source of the work is not available for anyone
+to copy, free of charge and under the terms of this License, through a
+publicly available network server or other readily accessible means,
+then you must either (1) cause the Corresponding Source to be so
+available, or (2) arrange to deprive yourself of the benefit of the
+patent license for this particular work, or (3) arrange, in a manner
+consistent with the requirements of this License, to extend the patent
+license to downstream recipients.  "Knowingly relying" means you have
+actual knowledge that, but for the patent license, your conveying the
+covered work in a country, or your recipient's use of the covered work
+in a country, would infringe one or more identifiable patents in that
+country that you have reason to believe are valid.
+
+  If, pursuant to or in connection with a single transaction or
+arrangement, you convey, or propagate by procuring conveyance of, a
+covered work, and grant a patent license to some of the parties
+receiving the covered work authorizing them to use, propagate, modify
+or convey a specific copy of the covered work, then the patent license
+you grant is automatically extended to all recipients of the covered
+work and works based on it.
+
+  A patent license is "discriminatory" if it does not include within
+the scope of its coverage, prohibits the exercise of, or is
+conditioned on the non-exercise of one or more of the rights that are
+specifically granted under this License.  You may not convey a covered
+work if you are a party to an arrangement with a third party that is
+in the business of distributing software, under which you make payment
+to the third party based on the extent of your activity of conveying
+the work, and under which the third party grants, to any of the
+parties who would receive the covered work from you, a discriminatory
+patent license (a) in connection with copies of the covered work
+conveyed by you (or copies made from those copies), or (b) primarily
+for and in connection with specific products or compilations that
+contain the covered work, unless you entered into that arrangement,
+or that patent license was granted, prior to 28 March 2007.
+
+  Nothing in this License shall be construed as excluding or limiting
+any implied license or other defenses to infringement that may
+otherwise be available to you under applicable patent law.
+
+  12. No Surrender of Others' Freedom.
+
+  If conditions are imposed on you (whether by court order, agreement or
+otherwise) that contradict the conditions of this License, they do not
+excuse you from the conditions of this License.  If you cannot convey a
+covered work so as to satisfy simultaneously your obligations under this
+License and any other pertinent obligations, then as a consequence you may
+not convey it at all.  For example, if you agree to terms that obligate you
+to collect a royalty for further conveying from those to whom you convey
+the Program, the only way you could satisfy both those terms and this
+License would be to refrain entirely from conveying the Program.
+
+  13. Use with the GNU Affero General Public License.
+
+  Notwithstanding any other provision of this License, you have
+permission to link or combine any covered work with a work licensed
+under version 3 of the GNU Affero General Public License into a single
+combined work, and to convey the resulting work.  The terms of this
+License will continue to apply to the part which is the covered work,
+but the special requirements of the GNU Affero General Public License,
+section 13, concerning interaction through a network will apply to the
+combination as such.
+
+  14. Revised Versions of this License.
+
+  The Free Software Foundation may publish revised and/or new versions of
+the GNU General Public License from time to time.  Such new versions will
+be similar in spirit to the present version, but may differ in detail to
+address new problems or concerns.
+
+  Each version is given a distinguishing version number.  If the
+Program specifies that a certain numbered version of the GNU General
+Public License "or any later version" applies to it, you have the
+option of following the terms and conditions either of that numbered
+version or of any later version published by the Free Software
+Foundation.  If the Program does not specify a version number of the
+GNU General Public License, you may choose any version ever published
+by the Free Software Foundation.
+
+  If the Program specifies that a proxy can decide which future
+versions of the GNU General Public License can be used, that proxy's
+public statement of acceptance of a version permanently authorizes you
+to choose that version for the Program.
+
+  Later license versions may give you additional or different
+permissions.  However, no additional obligations are imposed on any
+author or copyright holder as a result of your choosing to follow a
+later version.
+
+  15. Disclaimer of Warranty.
+
+  THERE IS NO WARRANTY FOR THE PROGRAM, TO THE EXTENT PERMITTED BY
+APPLICABLE LAW.  EXCEPT WHEN OTHERWISE STATED IN WRITING THE COPYRIGHT
+HOLDERS AND/OR OTHER PARTIES PROVIDE THE PROGRAM "AS IS" WITHOUT WARRANTY
+OF ANY KIND, EITHER EXPRESSED OR IMPLIED, INCLUDING, BUT NOT LIMITED TO,
+THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE.  THE ENTIRE RISK AS TO THE QUALITY AND PERFORMANCE OF THE PROGRAM
+IS WITH YOU.  SHOULD THE PROGRAM PROVE DEFECTIVE, YOU ASSUME THE COST OF
+ALL NECESSARY SERVICING, REPAIR OR CORRECTION.
+
+  16. Limitation of Liability.
+
+  IN NO EVENT UNLESS REQUIRED BY APPLICABLE LAW OR AGREED TO IN WRITING
+WILL ANY COPYRIGHT HOLDER, OR ANY OTHER PARTY WHO MODIFIES AND/OR CONVEYS
+THE PROGRAM AS PERMITTED ABOVE, BE LIABLE TO YOU FOR DAMAGES, INCLUDING ANY
+GENERAL, SPECIAL, INCIDENTAL OR CONSEQUENTIAL DAMAGES ARISING OUT OF THE
+USE OR INABILITY TO USE THE PROGRAM (INCLUDING BUT NOT LIMITED TO LOSS OF
+DATA OR DATA BEING RENDERED INACCURATE OR LOSSES SUSTAINED BY YOU OR THIRD
+PARTIES OR A FAILURE OF THE PROGRAM TO OPERATE WITH ANY OTHER PROGRAMS),
+EVEN IF SUCH HOLDER OR OTHER PARTY HAS BEEN ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGES.
+
+  17. Interpretation of Sections 15 and 16.
+
+  If the disclaimer of warranty and limitation of liability provided
+above cannot be given local legal effect according to their terms,
+reviewing courts shall apply local law that most closely approximates
+an absolute waiver of all civil liability in connection with the
+Program, unless a warranty or assumption of liability accompanies a
+copy of the Program in return for a fee.
+
+                     END OF TERMS AND CONDITIONS
+
+            How to Apply These Terms to Your New Programs
+
+  If you develop a new program, and you want it to be of the greatest
+possible use to the public, the best way to achieve this is to make it
+free software which everyone can redistribute and change under these terms.
+
+  To do so, attach the following notices to the program.  It is safest
+to attach them to the start of each source file to most effectively
+state the exclusion of warranty; and each file should have at least
+the "copyright" line and a pointer to where the full notice is found.
+
+    <one line to give the program's name and a brief idea of what it does.>
+    Copyright (C) <year>  <name of author>
+
+    This program is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    This program is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+Also add information on how to contact you by electronic and paper mail.
+
+  If the program does terminal interaction, make it output a short
+notice like this when it starts in an interactive mode:
+
+    <program>  Copyright (C) <year>  <name of author>
+    This program comes with ABSOLUTELY NO WARRANTY; for details type `show w'.
+    This is free software, and you are welcome to redistribute it
+    under certain conditions; type `show c' for details.
+
+The hypothetical commands `show w' and `show c' should show the appropriate
+parts of the General Public License.  Of course, your program's commands
+might be different; for a GUI interface, you would use an "about box".
+
+  You should also get your employer (if you work as a programmer) or school,
+if any, to sign a "copyright disclaimer" for the program, if necessary.
+For more information on this, and how to apply and follow the GNU GPL, see
+<https://www.gnu.org/licenses/>.
+
+  The GNU General Public License does not permit incorporating your program
+into proprietary programs.  If your program is a subroutine library, you
+may consider it more useful to permit linking proprietary applications with
+the library.  If this is what you want to do, use the GNU Lesser General
+Public License instead of this License.  But first, please read
+<https://www.gnu.org/licenses/why-not-lgpl.html>.
+/* LFM3 BPE tokenizer: pure C11 + AVX2.
+ *
+ * Pipeline: added-token scan (leftmost-longest) -> Split pre-tokenizer (the
+ * Unicode regex from tokenizer.json, hand-coded) -> ByteLevel map -> BPE with
+ * a pair hash table, min-heap merge queue and a word cache.
+ *
+ * AVX2 is used where it measurably helps: ASCII run classification in the
+ * pre-tokenizer (32 bytes per iteration) and the identity fast path of the
+ * byte-level map.
+ */
+#include "lfm_tok.h"
+
+#include <immintrin.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define NIL 0xFFFFFFFFu
+#define MAX_CACHE_KEY 64u
+
+/* Header indices of the data blob; must match gen_tables.py. */
+enum {
+    H_MAGIC = 0, H_VERSION, H_NVOCAB, H_VOCAB_OFF, H_VOCAB_STR_OFF,
+    H_NMERGE, H_MERGES_OFF, H_NSPECIAL, H_SPECIAL_OFF, H_SPECIAL_STR_OFF,
+    H_STAGE1_OFF, H_NSTAGE2, H_STAGE2_OFF, H_ASCII_OFF, H_BYTEID_OFF,
+    H_BYTECP_OFF, H_MAXID, H_TOTAL, H_IGNORE_MERGES
+};
+#define BLOB_MAGIC 0x4C464D31u
+#define BLOB_VERSION 1u
+
+enum { CLS_OTHER = 0, CLS_LETTER = 1, CLS_NUMBER = 2, CLS_SPACE = 3 };
+
+typedef struct {
+    uint64_t key;      /* (a << 32) | b, UINT64_MAX = empty */
+    uint32_t merged;
+    uint32_t rank;
+} merge_slot;
+
+typedef struct {
+    uint64_t hash;
+    uint32_t key_off, key_len, ids_off, n_ids;
+} cache_ent;
+
+typedef struct {
+    uint64_t hash;
+    uint32_t off, len, id;
+} vocab_slot;
+
+typedef struct {
+    uint32_t rank, pos, gen;
+} heap_ent;
+
+/* BPE merge order: lowest rank first, then leftmost pair. */
+static inline int heap_less(const heap_ent *a, const heap_ent *b)
+{
+    if (a->rank != b->rank)
+        return a->rank < b->rank;
+    return a->pos < b->pos;
+}
+
+struct lfm_tok {
+    /* blob sections */
+    uint32_t n_vocab, max_id;
+    const unsigned char *blob;
+    const unsigned char *vocab_off;   /* u32[n_vocab + 1] */
+    const char *vocab_str;
+    uint32_t n_merge;
+    const unsigned char *merges;      /* u32[3] per merge, rank order */
+    uint32_t n_special;
+    const unsigned char *special_tab; /* {u32 id, u32 str_off} */
+    const char *special_str_blob;
+    const unsigned char *stage1;      /* u16[0x1100] */
+    const unsigned char *stage2;      /* u8[n_stage2 * 256] */
+    const unsigned char *ascii_cls;   /* u8[128] */
+    const unsigned char *byte_id;     /* u32[256] */
+    const unsigned char *byte_cp;     /* u32[256] */
+
+    /* runtime tables */
+    merge_slot *mh;
+    uint32_t mh_mask, mh_bits;
+
+    /* vocab string -> id (for ignore_merges) */
+    int ignore_merges;
+    vocab_slot *vh;
+    uint32_t vh_mask, vh_bits;
+
+    unsigned char special_first[32];  /* bitmap of first bytes */
+    unsigned char *special_flag;      /* per token id */
+    uint32_t *sp_id;
+    const char **sp_str;
+    uint32_t *sp_len;
+
+    uint16_t cp2byte[324];
+
+    /* BPE word scratch */
+    uint32_t *sym, *prev, *next, *gen;
+    heap_ent *heap;
+    size_t word_cap;
+
+    /* word cache */
+    cache_ent *cache;
+    uint32_t cache_mask;
+    unsigned char *arena;
+    size_t arena_cap, arena_used;
+};
+
+/* ---------- blob readers ---------- */
+
+static inline uint32_t rd32(const unsigned char *p)
+{
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+static inline uint16_t rd16(const unsigned char *p)
+{
+    uint16_t v;
+    memcpy(&v, p, 2);
+    return v;
+}
+
+static void *xmalloc(size_t n)
+{
+    void *p = malloc(n);
+    if (!p) {
+        fprintf(stderr, "lfm_tok: out of memory\n");
+        abort();
+    }
+    return p;
+}
+
+static void *xrealloc(void *p, size_t n)
+{
+    void *q = realloc(p, n);
+    if (!q) {
+        fprintf(stderr, "lfm_tok: out of memory\n");
+        abort();
+    }
+    return q;
+}
+
+/* ---------- unicode classification ---------- */
+
+static inline unsigned cls_of_cp(const lfm_tok *t, uint32_t cp)
+{
+    if (cp < 0x80)
+        return t->ascii_cls[cp];
+    if (cp >= 0x110000)
+        return CLS_OTHER;
+    unsigned blk = rd16(t->stage1 + 2 * (cp >> 8));
+    return t->stage2[(blk << 8) | (cp & 0xFF)];
+}
+
+/* Decode one UTF-8 sequence; returns length (>= 1). Invalid bytes decode as
+ * themselves with length 1. */
+static inline size_t utf8_next(const unsigned char *s, size_t i, size_t n, uint32_t *cp)
+{
+    unsigned char c = s[i];
+    if (c < 0x80) {
+        *cp = c;
+        return 1;
+    }
+    size_t len = (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 0;
+    if (!len || i + len > n) {
+        *cp = c;
+        return 1;
+    }
+    uint32_t v = c & (0x7F >> len);
+    for (size_t k = 1; k < len; k++) {
+        if ((s[i + k] & 0xC0) != 0x80) {
+            *cp = c;
+            return 1;
+        }
+        v = (v << 6) | (s[i + k] & 0x3F);
+    }
+    *cp = v;
+    return len;
+}
+
+/* ---------- AVX2 ASCII masks ---------- */
+
+/* ASCII letter / digit / whitespace mask for 32 bytes (all must be < 0x80). */
+static inline uint32_t ascii_mask(const unsigned char *p, int want)
+{
+    __m256i v = _mm256_loadu_si256((const __m256i *)p);
+    __m256i lower = _mm256_or_si256(v, _mm256_set1_epi8(0x20));
+    __m256i letter = _mm256_and_si256(
+        _mm256_cmpgt_epi8(lower, _mm256_set1_epi8('a' - 1)),
+        _mm256_cmpgt_epi8(_mm256_set1_epi8('z' + 1), lower));
+    __m256i digit = _mm256_and_si256(
+        _mm256_cmpgt_epi8(v, _mm256_set1_epi8('0' - 1)),
+        _mm256_cmpgt_epi8(_mm256_set1_epi8('9' + 1), v));
+    /* ASCII whitespace: ' ' or \t..\r */
+    __m256i space = _mm256_or_si256(
+        _mm256_cmpeq_epi8(v, _mm256_set1_epi8(' ')),
+        _mm256_and_si256(_mm256_cmpgt_epi8(v, _mm256_set1_epi8('\t' - 1)),
+                         _mm256_cmpgt_epi8(_mm256_set1_epi8('\r' + 1), v)));
+    __m256i m;
+    switch (want) {
+    case CLS_LETTER:
+        m = letter;
+        break;
+    case CLS_NUMBER:
+        m = digit;
+        break;
+    case CLS_SPACE:
+        m = space;
+        break;
+    default:
+        m = _mm256_andnot_si256(_mm256_or_si256(_mm256_or_si256(letter, digit), space),
+                               _mm256_set1_epi8(-1));
+        break;
+    }
+    return (uint32_t)_mm256_movemask_epi8(m);
+}
+
+/* Length of the run of codepoints of class `want` starting at i.
+ * AVX2 fast path while 32 ASCII bytes are available, scalar for the rest. */
+static size_t run_cls(const lfm_tok *t, const unsigned char *s, size_t i, size_t n,
+                      unsigned want)
+{
+    size_t start = i;
+    while (i + 32 <= n) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(s + i));
+        if (_mm256_movemask_epi8(v) != 0) /* any byte >= 0x80: scalar from here */
+            break;
+        uint32_t z = ~ascii_mask(s + i, want);
+        if (z) {
+            i += (size_t)__builtin_ctz(z);
+            return i - start;
+        }
+        i += 32;
+    }
+    while (i < n) {
+        uint32_t cp;
+        size_t len = utf8_next(s, i, n, &cp);
+        if (cls_of_cp(t, cp) != want)
+            break;
+        i += len;
+    }
+    return i - start;
+}
+
+/* [\r\n]* run length. */
+static size_t run_crlf(const unsigned char *s, size_t i, size_t n)
+{
+    size_t start = i;
+    while (i < n && (s[i] == '\r' || s[i] == '\n'))
+        i++;
+    return i - start;
+}
+
+/* ---------- pre-tokenizer regex ---------- */
+/*
+ * (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}|
+ *  ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+ */
+
+static inline int is_crlf(unsigned char c)
+{
+    return c == '\r' || c == '\n';
+}
+
+/* Case-insensitive match of one of the contraction suffixes at i. */
+static size_t match_contraction(const unsigned char *s, size_t i, size_t n)
+{
+    if (i + 1 >= n || s[i] != '\'')
+        return 0;
+    switch (s[i + 1] | 0x20) {
+    case 's': case 't': case 'm': case 'd':
+        return 2;
+    case 'r':
+    case 'v':
+        if (i + 2 < n && (s[i + 2] | 0x20) == 'e')
+            return 3;
+        return 0;
+    case 'l':
+        if (i + 2 < n && (s[i + 2] | 0x20) == 'l')
+            return 3;
+        return 0;
+    }
+    return 0;
+}
+
+/* Length of the regex match starting at i (always > 0 for any input). */
+static size_t match_alt(const lfm_tok *t, const unsigned char *s, size_t i, size_t n)
+{
+    size_t len;
+
+    /* 1: (?i:'s|'t|'re|'ve|'m|'ll|'d) */
+    if ((len = match_contraction(s, i, n)))
+        return len;
+
+    /* 2: [^\r\n\p{L}\p{N}]?\p{L}+ */
+    {
+        uint32_t cp;
+        size_t l = utf8_next(s, i, n, &cp);
+        unsigned cls = cls_of_cp(t, cp);
+        if (!is_crlf(s[i]) && cls != CLS_LETTER && cls != CLS_NUMBER) {
+            size_t r = run_cls(t, s, i + l, n, CLS_LETTER);
+            if (r)
+                return l + r;
+        }
+        size_t r = run_cls(t, s, i, n, CLS_LETTER);
+        if (r)
+            return r;
+    }
+
+    /* 3: \p{N}{1,3} */
+    if ((len = run_cls(t, s, i, n, CLS_NUMBER))) {
+        /* at most three codepoints, not bytes */
+        size_t l = 0, cnt = 0;
+        while (l < len && cnt < 3) {
+            uint32_t cp;
+            l += utf8_next(s, i + l, n, &cp);
+            cnt++;
+        }
+        return l;
+    }
+
+    /* 4: ' ?[^\s\p{L}\p{N}]+[\r\n]*' */
+    {
+        size_t j = i;
+        if (s[i] == ' ')
+            j++;
+        size_t r = run_cls(t, s, j, n, CLS_OTHER);
+        if (r)
+            return (j - i) + r + run_crlf(s, j + r, n);
+        r = run_cls(t, s, i, n, CLS_OTHER);
+        if (r)
+            return r + run_crlf(s, i + r, n);
+    }
+
+    /* 5: \s*[\r\n]+ -> whitespace run up to and including its last CR/LF */
+    {
+        size_t w = run_cls(t, s, i, n, CLS_SPACE);
+        size_t last = 0;
+        for (size_t k = w; k > 0; k--) {
+            if (is_crlf(s[i + k - 1])) {
+                last = k;
+                break;
+            }
+        }
+        if (last)
+            return last;
+        /* 6: \s+(?!\S) -> leave the last whitespace codepoint before a non-space */
+        if (w) {
+            if (i + w == n)
+                return w;
+            if (w >= 2) {
+                size_t k = i + w;
+                while (k > i && (s[k - 1] & 0xC0) == 0x80)
+                    k--;
+                if (k > i)
+                    k--; /* start of the last codepoint */
+                if (k > i)
+                    return k - i;
+            }
+        }
+        /* 7: \s+ */
+        if (w)
+            return w;
+    }
+    /* Unreachable for valid UTF-8: every codepoint is L, N, space or other. */
+    return 1;
+}
+
+/* ---------- BPE ---------- */
+
+static inline const merge_slot *merge_find(const lfm_tok *t, uint32_t a, uint32_t b)
+{
+    uint64_t key = ((uint64_t)a << 32) | b;
+    uint32_t i = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> (64 - t->mh_bits));
+    for (;;) {
+        const merge_slot *slot = &t->mh[i];
+        if (slot->key == key)
+            return slot;
+        if (slot->key == UINT64_MAX)
+            return NULL;
+        i = (i + 1) & t->mh_mask;
+    }
+}
+
+static void heap_push(lfm_tok *t, size_t *heap_n, uint32_t rank, uint32_t pos, uint32_t gen)
+{
+    size_t i = (*heap_n)++;
+    t->heap[i].rank = rank;
+    t->heap[i].pos = pos;
+    t->heap[i].gen = gen;
+    while (i) {
+        size_t parent = (i - 1) / 2;
+        if (heap_less(&t->heap[parent], &t->heap[i]))
+            break;
+        heap_ent tmp = t->heap[parent];
+        t->heap[parent] = t->heap[i];
+        t->heap[i] = tmp;
+        i = parent;
+    }
+}
+
+static heap_ent heap_pop(lfm_tok *t, size_t *heap_n)
+{
+    heap_ent top = t->heap[0];
+    t->heap[0] = t->heap[--(*heap_n)];
+    size_t i = 0;
+    for (;;) {
+        size_t l = 2 * i + 1, r = l + 1, m = i;
+        if (l < *heap_n && heap_less(&t->heap[l], &t->heap[m]))
+            m = l;
+        if (r < *heap_n && heap_less(&t->heap[r], &t->heap[m]))
+            m = r;
+        if (m == i)
+            break;
+        heap_ent tmp = t->heap[m];
+        t->heap[m] = t->heap[i];
+        t->heap[i] = tmp;
+        i = m;
+    }
+    return top;
+}
+
+static void push_pair(lfm_tok *t, size_t *heap_n, uint32_t pos)
+{
+    if (pos == NIL || t->next[pos] == NIL)
+        return;
+    const merge_slot *slot = merge_find(t, t->sym[pos], t->sym[t->next[pos]]);
+    if (slot)
+        heap_push(t, heap_n, slot->rank, pos, t->gen[pos]);
+}
+
+static uint64_t hash_bytes(const void *p, size_t n)
+{
+    const unsigned char *s = p;
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < n; i++) {
+        h ^= s[i];
+        h *= 0x100000001b3ull;
+    }
+    return h;
+}
+
+static void cache_clear(lfm_tok *t)
+{
+    memset(t->cache, 0, ((size_t)t->cache_mask + 1) * sizeof(cache_ent));
+    t->arena_used = 0;
+}
+
+typedef struct {
+    uint32_t *ids;
+    size_t n, cap;
+} idvec;
+
+/* Byte-level map: b -> byte_cp[b], written as UTF-8. Most bytes map to a
+ * single codepoint < 0x144. Returns bytes written (max 4 per input byte). */
+static size_t byte_map(const lfm_tok *t, const unsigned char *in, size_t len,
+                       unsigned char *out)
+{
+    size_t o = 0;
+    for (size_t i = 0; i < len; i++) {
+        uint32_t cp = rd32(t->byte_cp + 4 * in[i]);
+        if (cp < 0x80) {
+            out[o++] = (unsigned char)cp;
+        } else if (cp < 0x800) {
+            out[o++] = (unsigned char)(0xC0 | (cp >> 6));
+            out[o++] = (unsigned char)(0x80 | (cp & 0x3F));
+        } else {
+            out[o++] = (unsigned char)(0xE0 | (cp >> 12));
+            out[o++] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
+            out[o++] = (unsigned char)(0x80 | (cp & 0x3F));
+        }
+    }
+    return o;
+}
+
+/* BPE one pre-token piece; appends ids. */
+static void bpe_piece(lfm_tok *t, const unsigned char *piece, size_t len, idvec *out)
+{
+    /* ignore_merges: a piece that is already a vocab token is emitted whole */
+    if (t->ignore_merges) {
+        unsigned char stackbuf[256];
+        unsigned char *mapped = len <= 64 ? stackbuf : xmalloc(4 * len + 4);
+        size_t mlen = byte_map(t, piece, len, mapped);
+        uint64_t hv = hash_bytes(mapped, mlen);
+        uint32_t i = (uint32_t)((hv * 0x9E3779B97F4A7C15ull) >> (64 - t->vh_bits));
+        int found = 0;
+        while (t->vh[i].len) {
+            if (t->vh[i].hash == hv && t->vh[i].len == mlen &&
+                memcmp(t->vocab_str + t->vh[i].off, mapped, mlen) == 0) {
+                if (out->n == out->cap) {
+                    out->cap *= 2;
+                    out->ids = xrealloc(out->ids, out->cap * sizeof(uint32_t));
+                }
+                out->ids[out->n++] = t->vh[i].id;
+                found = 1;
+                break;
+            }
+            i = (i + 1) & t->vh_mask;
+        }
+        if (mapped != stackbuf)
+            free(mapped);
+        if (found)
+            return;
+    }
+
+    uint64_t h = 0;
+    cache_ent *ce = NULL;
+    if (len <= MAX_CACHE_KEY) {
+        h = hash_bytes(piece, len);
+        ce = &t->cache[h & t->cache_mask];
+        if (ce->key_len == len && ce->hash == h &&
+            memcmp(t->arena + ce->key_off, piece, len) == 0) {
+            size_t n_ids = ce->n_ids;
+            const uint32_t *ids = (const uint32_t *)(t->arena + ce->ids_off);
+            if (out->n + n_ids > out->cap) {
+                while (out->n + n_ids > out->cap)
+                    out->cap *= 2;
+                out->ids = xrealloc(out->ids, out->cap * sizeof(uint32_t));
+            }
+            memcpy(out->ids + out->n, ids, n_ids * sizeof(uint32_t));
+            out->n += n_ids;
+            return;
+        }
+    }
+
+    if (len > t->word_cap) {
+        size_t cap = t->word_cap ? t->word_cap : 64;
+        while (cap < len)
+            cap *= 2;
+        free(t->sym);
+        free(t->prev);
+        free(t->heap);
+        t->sym = xmalloc(cap * 4 * sizeof(uint32_t));
+        t->prev = xmalloc(cap * 4 * sizeof(uint32_t));
+        t->heap = xmalloc(cap * 3 * sizeof(heap_ent));
+        t->next = t->sym + cap;
+        t->gen = t->prev + cap;
+        t->word_cap = cap;
+    }
+
+    for (size_t i = 0; i < len; i++) {
+        t->sym[i] = rd32(t->byte_id + 4 * piece[i]);
+        t->prev[i] = i ? (uint32_t)i - 1 : NIL;
+        t->next[i] = i + 1 < len ? (uint32_t)i + 1 : NIL;
+        t->gen[i] = 0;
+    }
+    size_t heap_n = 0;
+    for (size_t i = 0; i + 1 < len; i++)
+        push_pair(t, &heap_n, (uint32_t)i);
+
+    while (heap_n) {
+        heap_ent e = heap_pop(t, &heap_n);
+        uint32_t p = e.pos;
+        if (t->gen[p] != e.gen || t->next[p] == NIL)
+            continue;
+        const merge_slot *slot = merge_find(t, t->sym[p], t->sym[t->next[p]]);
+        if (!slot || slot->rank != e.rank)
+            continue;
+        uint32_t b = t->next[p];
+        t->sym[p] = slot->merged;
+        t->next[p] = t->next[b];
+        if (t->next[b] != NIL)
+            t->prev[t->next[b]] = p;
+        t->gen[p]++;
+        t->gen[b]++;
+        push_pair(t, &heap_n, t->prev[p]);
+        push_pair(t, &heap_n, p);
+    }
+
+    size_t start = out->n;
+    for (uint32_t i = 0; i != NIL; i = t->next[i]) {
+        if (out->n == out->cap) {
+            out->cap *= 2;
+            out->ids = xrealloc(out->ids, out->cap * sizeof(uint32_t));
+        }
+        out->ids[out->n++] = t->sym[i];
+    }
+
+    if (ce && len <= MAX_CACHE_KEY) {
+        size_t n_ids = out->n - start;
+        size_t need = len + n_ids * 4 + 8;
+        if (t->arena_used + need > t->arena_cap)
+            cache_clear(t);
+        ce = &t->cache[h & t->cache_mask];
+        memcpy(t->arena + t->arena_used, piece, len);
+        uint32_t key_off = (uint32_t)t->arena_used;
+        t->arena_used += len;
+        t->arena_used = (t->arena_used + 3) & ~(size_t)3;
+        memcpy(t->arena + t->arena_used, out->ids + start, n_ids * 4);
+        ce->hash = h;
+        ce->key_off = key_off;
+        ce->key_len = (uint32_t)len;
+        ce->ids_off = (uint32_t)t->arena_used;
+        ce->n_ids = (uint32_t)n_ids;
+        t->arena_used += n_ids * 4;
+    }
+}
+
+/* ---------- public API ---------- */
+
+lfm_tok *lfm_tok_open(const unsigned char *blob, size_t len)
+{
+    if (len < 24 * 4 || rd32(blob) != BLOB_MAGIC || rd32(blob + 4) != BLOB_VERSION) {
+        fprintf(stderr, "lfm_tok: bad data blob\n");
+        return NULL;
+    }
+    lfm_tok *t = calloc(1, sizeof(*t));
+    if (!t)
+        return NULL;
+    t->blob = blob;
+    t->n_vocab = rd32(blob + 4 * H_NVOCAB);
+    t->vocab_off = blob + rd32(blob + 4 * H_VOCAB_OFF);
+    t->vocab_str = (const char *)blob + rd32(blob + 4 * H_VOCAB_STR_OFF);
+    t->n_merge = rd32(blob + 4 * H_NMERGE);
+    t->merges = blob + rd32(blob + 4 * H_MERGES_OFF);
+    t->n_special = rd32(blob + 4 * H_NSPECIAL);
+    t->special_tab = blob + rd32(blob + 4 * H_SPECIAL_OFF);
+    t->special_str_blob = (const char *)blob + rd32(blob + 4 * H_SPECIAL_STR_OFF);
+    t->stage1 = blob + rd32(blob + 4 * H_STAGE1_OFF);
+    t->stage2 = blob + rd32(blob + 4 * H_STAGE2_OFF);
+    t->ascii_cls = blob + rd32(blob + 4 * H_ASCII_OFF);
+    t->byte_id = blob + rd32(blob + 4 * H_BYTEID_OFF);
+    t->byte_cp = blob + rd32(blob + 4 * H_BYTECP_OFF);
+    t->max_id = rd32(blob + 4 * H_MAXID);
+    t->ignore_merges = rd32(blob + 4 * H_IGNORE_MERGES);
+
+    /* merge hash table */
+    t->mh_bits = 10;
+    while ((1u << t->mh_bits) < t->n_merge * 2)
+        t->mh_bits++;
+    t->mh_mask = (1u << t->mh_bits) - 1;
+    t->mh = xmalloc(((size_t)t->mh_mask + 1) * sizeof(merge_slot));
+    memset(t->mh, 0xFF, ((size_t)t->mh_mask + 1) * sizeof(merge_slot));
+    for (uint32_t r = 0; r < t->n_merge; r++) {
+        const unsigned char *e = t->merges + (size_t)r * 12;
+        uint64_t key = ((uint64_t)rd32(e) << 32) | rd32(e + 4);
+        uint32_t i = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> (64 - t->mh_bits));
+        while (t->mh[i].key != UINT64_MAX)
+            i = (i + 1) & t->mh_mask;
+        t->mh[i].key = key;
+        t->mh[i].merged = rd32(e + 8);
+        t->mh[i].rank = r;
+    }
+
+    /* vocab string -> id table (only needed for ignore_merges) */
+    if (t->ignore_merges) {
+        t->vh_bits = 10;
+        while ((1u << t->vh_bits) < t->n_vocab * 2)
+            t->vh_bits++;
+        t->vh_mask = (1u << t->vh_bits) - 1;
+        t->vh = xmalloc(((size_t)t->vh_mask + 1) * sizeof(vocab_slot));
+        memset(t->vh, 0, ((size_t)t->vh_mask + 1) * sizeof(vocab_slot));
+        for (uint32_t id = 0; id < t->n_vocab; id++) {
+            uint32_t off = rd32(t->vocab_off + 4 * id);
+            uint32_t end = rd32(t->vocab_off + 4 * (id + 1));
+            uint64_t h = hash_bytes(t->vocab_str + off, end - off);
+            uint32_t i = (uint32_t)((h * 0x9E3779B97F4A7C15ull) >> (64 - t->vh_bits));
+            while (t->vh[i].len)
+                i = (i + 1) & t->vh_mask;
+            t->vh[i].hash = h;
+            t->vh[i].off = off;
+            t->vh[i].len = end - off;
+            t->vh[i].id = id;
+        }
+    }
+
+    /* special tokens */
+    t->special_flag = calloc((size_t)t->max_id / 8 + 1, 1);
+    t->sp_id = xmalloc(t->n_special * sizeof(uint32_t));
+    t->sp_str = xmalloc(t->n_special * sizeof(char *));
+    t->sp_len = xmalloc(t->n_special * sizeof(uint32_t));
+    for (uint32_t k = 0; k < t->n_special; k++) {
+        const unsigned char *e = t->special_tab + (size_t)k * 12;
+        uint32_t id = rd32(e), off = rd32(e + 4), is_special = rd32(e + 8);
+        const char *str = t->special_str_blob + off;
+        size_t slen = strlen(str);
+        t->sp_id[k] = id;
+        t->sp_str[k] = str;
+        t->sp_len[k] = (uint32_t)slen;
+        t->special_first[(unsigned char)str[0] >> 3] |= (unsigned char)(1u << (str[0] & 7));
+        if (is_special)
+            t->special_flag[id >> 3] |= (unsigned char)(1u << (id & 7));
+    }
+
+    /* byte-level inverse map for decoding */
+    for (size_t i = 0; i < 324; i++)
+        t->cp2byte[i] = 0xFFFF;
+    for (uint32_t b = 0; b < 256; b++)
+        t->cp2byte[rd32(t->byte_cp + 4 * b)] = (uint16_t)b;
+
+    t->cache_mask = (1u << 14) - 1;
+    t->cache = xmalloc(((size_t)t->cache_mask + 1) * sizeof(cache_ent));
+    memset(t->cache, 0, ((size_t)t->cache_mask + 1) * sizeof(cache_ent));
+    t->arena_cap = 4u << 20;
+    t->arena = xmalloc(t->arena_cap);
+
+    return t;
+}
+
+void lfm_tok_free(lfm_tok *t)
+{
+    if (!t)
+        return;
+    free(t->mh);
+    free(t->vh);
+    free(t->special_flag);
+    free(t->sp_id);
+    free(t->sp_str);
+    free(t->sp_len);
+    free(t->sym);
+    free(t->prev);
+    free(t->heap);
+    free(t->cache);
+    free(t->arena);
+    free(t);
+}
+
+/* Longest special token starting at i, or 0. */
+static size_t match_special(const lfm_tok *t, const unsigned char *s, size_t i, size_t n)
+{
+    unsigned char c = s[i];
+    if (!(t->special_first[c >> 3] & (1u << (c & 7))))
+        return 0;
+    size_t best = 0;
+    for (uint32_t k = 0; k < t->n_special; k++) {
+        uint32_t slen = t->sp_len[k];
+        if (slen <= best || slen > n - i)
+            continue;
+        if (memcmp(s + i, t->sp_str[k], slen) == 0)
+            best = slen;
+    }
+    return best;
+}
+
+typedef struct {
+    idvec vec;
+} bpe_ctx;
+
+static void split_pieces(const lfm_tok *t, const unsigned char *s, size_t n,
+                         void (*cb)(void *, const unsigned char *, size_t), void *ud)
+{
+    size_t i = 0;
+    while (i < n) {
+        size_t len = match_alt(t, s, i, n);
+        cb(ud, s + i, len);
+        i += len;
+    }
+}
+
+/* encode context: tokenizer + accumulating id vector */
+typedef struct {
+    lfm_tok *t;
+    idvec vec;
+} enc_ctx;
+
+static void enc_piece_cb(void *ud, const unsigned char *piece, size_t len)
+{
+    enc_ctx *c = ud;
+    bpe_piece(c->t, piece, len, &c->vec);
+}
+
+uint32_t *lfm_tok_encode(lfm_tok *t, const char *text, size_t len, size_t *n_out)
+{
+    const unsigned char *s = (const unsigned char *)text;
+    enc_ctx ctx;
+    ctx.t = t;
+    ctx.vec.n = 0;
+    ctx.vec.cap = len + 16;
+    ctx.vec.ids = xmalloc(ctx.vec.cap * sizeof(uint32_t));
+
+    size_t pos = 0, seg = 0;
+    while (pos < len) {
+        size_t m = match_special(t, s, pos, len);
+        if (!m) {
+            pos++;
+            continue;
+        }
+        if (pos > seg)
+            split_pieces(t, s + seg, pos - seg, enc_piece_cb, &ctx);
+        uint32_t id = 0;
+        for (uint32_t k = 0; k < t->n_special; k++) {
+            if (t->sp_len[k] == m && memcmp(t->sp_str[k], s + pos, m) == 0) {
+                id = t->sp_id[k];
+                break;
+            }
+        }
+        if (ctx.vec.n == ctx.vec.cap) {
+            ctx.vec.cap *= 2;
+            ctx.vec.ids = xrealloc(ctx.vec.ids, ctx.vec.cap * sizeof(uint32_t));
+        }
+        ctx.vec.ids[ctx.vec.n++] = id;
+        pos += m;
+        seg = pos;
+    }
+    if (pos > seg)
+        split_pieces(t, s + seg, pos - seg, enc_piece_cb, &ctx);
+    *n_out = ctx.vec.n;
+    return ctx.vec.ids;
+}
+
+void lfm_tok_pretok(lfm_tok *t, const char *text, size_t len,
+                    void (*cb)(void *ud, const char *piece, size_t plen), void *ud)
+{
+    const unsigned char *s = (const unsigned char *)text;
+    size_t cap = 4096;
+    unsigned char *mapped = xmalloc(cap);
+    size_t i = 0;
+    while (i < len) {
+        size_t l = match_alt(t, s, i, len);
+        if (4 * l + 4 > cap) {
+            while (4 * l + 4 > cap)
+                cap *= 2;
+            mapped = xrealloc(mapped, cap);
+        }
+        size_t o = byte_map(t, s + i, l, mapped);
+        cb(ud, (const char *)mapped, o);
+        i += l;
+    }
+    free(mapped);
+}
+
+char *lfm_tok_decode(lfm_tok *t, const uint32_t *ids, size_t n, int skip_special,
+                     size_t *len_out)
+{
+    size_t cap = 64, len = 0;
+    char *out = xmalloc(cap);
+    for (size_t k = 0; k < n; k++) {
+        uint32_t id = ids[k];
+        if (id > t->max_id)
+            continue;
+        if (skip_special && (t->special_flag[id >> 3] & (1u << (id & 7))))
+            continue;
+        uint32_t off = rd32(t->vocab_off + 4 * id);
+        uint32_t end = rd32(t->vocab_off + 4 * (id + 1));
+        const unsigned char *str = (const unsigned char *)t->vocab_str + off;
+        size_t slen = end - off;
+        if (len + slen + 4 > cap) {
+            while (len + slen + 4 > cap)
+                cap *= 2;
+            out = xrealloc(out, cap);
+        }
+        size_t i = 0;
+        while (i < slen) {
+            uint32_t cp;
+            size_t l = utf8_next(str, i, slen, &cp);
+            if (cp < 324 && t->cp2byte[cp] != 0xFFFF) {
+                out[len++] = (char)t->cp2byte[cp];
+            } else {
+                memcpy(out + len, str + i, l);
+                len += l;
+            }
+            i += l;
+        }
+    }
+    if (len + 1 > cap)
+        out = xrealloc(out, len + 1);
+    out[len] = '\0';
+    if (len_out)
+        *len_out = len;
+    return out;
+}
+/* CLI for the LFM3 C tokenizer.
+ *
+ *   lfm-tok encode [FILE]        text -> ids
+ *   lfm-tok decode [FILE]        ids -> text
+ *   lfm-tok batch                binary protocol for the verifier
+ *   lfm-tok bench FILE [REPS]    encode throughput
+ */
+#include "lfm_tok.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static void die(const char *msg)
+{
+    fprintf(stderr, "lfm-tok: %s\n", msg);
+    exit(1);
+}
+
+static char *read_all(FILE *f, size_t *n)
+{
+    size_t cap = 1 << 20, len = 0;
+    char *buf = malloc(cap);
+    if (!buf)
+        die("out of memory");
+    for (;;) {
+        if (len == cap) {
+            cap *= 2;
+            buf = realloc(buf, cap);
+            if (!buf)
+                die("out of memory");
+        }
+        size_t r = fread(buf + len, 1, cap - len, f);
+        len += r;
+        if (r == 0)
+            break;
+    }
+    *n = len;
+    return buf;
+}
+
+static int read_u32(FILE *f, uint32_t *v)
+{
+    return fread(v, sizeof *v, 1, f) == 1;
+}
+
+static void write_u32(FILE *f, uint32_t v)
+{
+    fwrite(&v, sizeof v, 1, f);
+}
+
+static double now_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+typedef struct {
+    char *buf;
+    size_t n, cap;
+    size_t count;
+} bytebuf;
+
+static void bb_append(bytebuf *b, const void *p, size_t n)
+{
+    if (b->n + n > b->cap) {
+        while (b->n + n > b->cap)
+            b->cap = b->cap ? b->cap * 2 : 1024;
+        b->buf = realloc(b->buf, b->cap);
+        if (!b->buf)
+            die("out of memory");
+    }
+    memcpy(b->buf + b->n, p, n);
+    b->n += n;
+}
+
+static void piece_cb(void *ud, const char *piece, size_t len)
+{
+    bytebuf *b = ud;
+    uint32_t l = (uint32_t)len;
+    bb_append(b, &l, 4);
+    bb_append(b, piece, len);
+    b->count++;
+}
+
+/* Binary protocol: [u32 count] then count x [u32 len][bytes].
+ * Answer per string: [u32 n_ids][ids...][pieces as u32 len + bytes]. */
+static int cmd_batch(lfm_tok *t)
+{
+    uint32_t count;
+    if (!read_u32(stdin, &count))
+        die("batch: missing count");
+    bytebuf pieces = { 0 };
+    for (uint32_t k = 0; k < count; k++) {
+        uint32_t len;
+        if (!read_u32(stdin, &len))
+            die("batch: truncated input");
+        char *text = malloc(len + 1);
+        if (!text || fread(text, 1, len, stdin) != len)
+            die("batch: truncated input");
+        size_t n_ids;
+        uint32_t *ids = lfm_tok_encode(t, text, len, &n_ids);
+        write_u32(stdout, (uint32_t)n_ids);
+        fwrite(ids, sizeof *ids, n_ids, stdout);
+        size_t dec_len;
+        char *dec = lfm_tok_decode(t, ids, n_ids, 1, &dec_len);
+        write_u32(stdout, (uint32_t)dec_len);
+        fwrite(dec, 1, dec_len, stdout);
+        free(dec);
+        free(ids);
+        pieces.n = 0;
+        pieces.count = 0;
+        lfm_tok_pretok(t, text, len, piece_cb, &pieces);
+        write_u32(stdout, (uint32_t)pieces.count);
+        fwrite(pieces.buf, 1, pieces.n, stdout);
+        free(text);
+    }
+    free(pieces.buf);
+    return 0;
+}
+
+static int cmd_encode(lfm_tok *t, FILE *f)
+{
+    size_t n;
+    char *text = read_all(f, &n);
+    size_t n_ids;
+    uint32_t *ids = lfm_tok_encode(t, text, n, &n_ids);
+    for (size_t i = 0; i < n_ids; i++)
+        printf(i ? " %u" : "%u", ids[i]);
+    printf("\n");
+    free(ids);
+    free(text);
+    return 0;
+}
+
+static int cmd_decode(lfm_tok *t, FILE *f)
+{
+    size_t n;
+    char *text = read_all(f, &n);
+    size_t cap = n / 2 + 1, cnt = 0;
+    uint32_t *ids = malloc(cap * sizeof *ids);
+    char *p = text;
+    while (p < text + n && cnt < cap) {
+        char *end;
+        unsigned long v = strtoul(p, &end, 10);
+        if (end == p)
+            break;
+        ids[cnt++] = (uint32_t)v;
+        p = end;
+    }
+    size_t out_len;
+    char *out = lfm_tok_decode(t, ids, cnt, 1, &out_len);
+    fwrite(out, 1, out_len, stdout);
+    free(out);
+    free(ids);
+    free(text);
+    return 0;
+}
+
+static int cmp_double(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
+}
+
+static int cmd_bench(lfm_tok *t, const char *path, int reps)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        die("bench: cannot open file");
+    size_t n;
+    char *text = read_all(f, &n);
+    fclose(f);
+
+    double times[64];
+    size_t n_ids = 0;
+    for (int r = 0; r < reps + 1; r++) { /* first run is warmup */
+        double t0 = now_s();
+        uint32_t *ids = lfm_tok_encode(t, text, n, &n_ids);
+        double t1 = now_s();
+        free(ids);
+        if (r)
+            times[r - 1] = t1 - t0;
+    }
+    qsort(times, reps, sizeof(double), cmp_double);
+    double med = times[reps / 2], best = times[0];
+    printf("bytes=%zu tokens=%zu reps=%d best=%.6fs median=%.6fs\n", n, n_ids, reps, best, med);
+    printf("median: %.1f MB/s  %.0f tokens/s  %.1f ns/token\n",
+           (double)n / med / 1e6, (double)n_ids / med, med / (double)n_ids * 1e9);
+    printf("best:   %.1f MB/s  %.0f tokens/s  %.1f ns/token\n",
+           (double)n / best / 1e6, (double)n_ids / best, best / (double)n_ids * 1e9);
+    free(text);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    FILE *fp = fopen("/home/devansh/tokenizer/build/data.bin", "rb");
+    if (!fp)
+        die("cannot open tokenizer data blob");
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    unsigned char *blob = malloc(sz);
+    if (!blob)
+        die("out of memory");
+    if (fread(blob, 1, sz, fp) != (size_t)sz)
+        die("short read of data blob");
+    fclose(fp);
+
+    lfm_tok *t = lfm_tok_open(blob, sz);
+    if (!t)
+        die("failed to load tokenizer");
+    int rc = 0;
+    if (argc < 2)
+        die("usage: lfm-tok encode|decode|batch|bench");
+    if (strcmp(argv[1], "batch") == 0) {
+        rc = cmd_batch(t);
+    } else if (strcmp(argv[1], "encode") == 0) {
+        FILE *f = argc > 2 ? fopen(argv[2], "rb") : stdin;
+        if (!f)
+            die("cannot open input");
+        rc = cmd_encode(t, f);
+    } else if (strcmp(argv[1], "decode") == 0) {
+        FILE *f = argc > 2 ? fopen(argv[2], "rb") : stdin;
+        if (!f)
+            die("cannot open input");
+        rc = cmd_decode(t, f);
+    } else if (strcmp(argv[1], "bench") == 0) {
+        if (argc < 3)
+            die("bench needs a file");
+        rc = cmd_bench(t, argv[2], argc > 3 ? atoi(argv[3]) : 5);
+    } else {
+        die("unknown command");
+    }
+    lfm_tok_free(t);
+    return rc;
+}
+#!/usr/bin/env python3
+"""Generate build/data.bin for the C tokenizer from model/tokenizer.json.
+
+Layout: a 24*u32 header followed by 4-byte aligned sections (see HDR_* in
+src/lfm_tok.h). Unicode classes for the pre-tokenizer regex are probed from the
+reference tokenizers implementation so the tables match it exactly (UCD
+version differences included).
+"""
+import json
+import struct
+import sys
+
+MODEL = '/home/devansh/tokenizer/model/tokenizer.json'
+OUT = '/home/devansh/tokenizer/build/data.bin'
+
+MAGIC = 0x4C464D31  # 'LFM1'
+VERSION = 1
+
+CLS_OTHER, CLS_LETTER, CLS_NUMBER, CLS_SPACE = 0, 1, 2, 3
+
+
+def bytes_to_unicode():
+    bs = (list(range(ord('!'), ord('~') + 1)) + list(range(ord('\xa1'), ord('\xac') + 1))
+          + list(range(ord('\xae'), ord('\xff') + 1)))
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return dict(zip(bs, cs))
+
+
+def unicode_classes(tok_ref):
+    """Probe the reference pre-tokenizer for its per-codepoint class."""
+    probe = tok_ref.pre_tokenizer.pre_tokenize_str
+    cls = bytearray(0x110000)
+
+    def classify(cp):
+        if 0xD800 <= cp <= 0xDFFF:
+            return CLS_OTHER
+        ch = chr(cp)
+        # 'X X' is a single whitespace piece iff X is whitespace.
+        if len(probe(ch + ' ' + ch)) == 1:
+            return CLS_SPACE
+        # 'aXa' stays one letter run iff X is a letter.
+        if len(probe('a' + ch + 'a')) == 1:
+            return CLS_LETTER
+        # 'X1 x': the first piece covers both chars iff X is a number.
+        if probe(ch + '1 x')[0][1][1] == 2:
+            return CLS_NUMBER
+        return CLS_OTHER
+
+    for cp in range(0x110000):
+        cls[cp] = classify(cp)
+        if cp % 0x20000 == 0:
+            print(f'  unicode probe {cp:#x}', file=sys.stderr)
+    return bytes(cls)
+
+
+def two_stage(cls):
+    """Deduplicate 256-entry blocks for a compact class lookup."""
+    blocks = {}
+    stage1 = []
+    stage2 = bytearray()
+    for blk in range(0x1100):
+        chunk = cls[blk * 256:(blk + 1) * 256]
+        if chunk not in blocks:
+            blocks[chunk] = len(blocks)
+            stage2 += chunk
+        stage1.append(blocks[chunk])
+    assert len(blocks) < 0x10000
+    return struct.pack('<%dH' % len(stage1), *stage1), bytes(stage2), len(blocks)
+
+
+class Blob:
+    def __init__(self):
+        self.buf = bytearray(b'\0' * (24 * 4))  # header placeholder
+
+    def add(self, data):
+        while len(self.buf) % 4:
+            self.buf += b'\0'
+        off = len(self.buf)
+        self.buf += data
+        return off
+
+    def header(self, values):
+        assert len(values) == 24
+        self.buf[0:96] = struct.pack('<24I', *values)
+
+
+def main():
+    with open(MODEL) as f:
+        tj = json.load(f)
+    m = tj['model']
+    assert m['type'] == 'BPE'
+    vocab = dict(m['vocab'])
+    for t in tj['added_tokens']:
+        assert t['content'] not in vocab or vocab[t['content']] == t['id']
+        vocab[t['content']] = t['id']
+    max_id = max(vocab.values())
+    id2str = [''] * (max_id + 1)
+    for s, i in vocab.items():
+        id2str[i] = s
+    assert all(id2str), 'vocab has holes'
+
+    # Merges: pairs in priority order; merged id = id of the concatenation.
+    merges = m['merges']
+    pairs = []
+    seen = set()
+    for a, b in merges:
+        key = (vocab[a], vocab[b])
+        assert key not in seen, f'duplicate merge {a!r}+{b!r}'
+        seen.add(key)
+        merged = vocab[a + b]
+        pairs.append((key[0], key[1], merged))
+
+    # All added tokens are matched in text; only `special` ones are skipped by decode.
+    specials = [(t['id'], t['content'], 1 if t['special'] else 0) for t in tj['added_tokens']]
+
+    b2u = bytes_to_unicode()
+    byte_id = [vocab[chr(b2u[b])] for b in range(256)]
+    byte_cp = [b2u[b] for b in range(256)]
+
+    from tokenizers import Tokenizer
+    tok_ref = Tokenizer.from_file(MODEL)
+    print('probing unicode classes from reference pre-tokenizer...', file=sys.stderr)
+    cls = unicode_classes(tok_ref)
+    stage1, stage2, n_blocks = two_stage(cls)
+    ascii_tbl = cls[:0x80]
+    counts = [cls.count(c) for c in range(4)]
+    print(f'classes: other={counts[0]} letter={counts[1]} number={counts[2]} space={counts[3]}',
+          file=sys.stderr)
+
+    blob = Blob()
+    vocab_off_arr = bytearray()
+    vocab_str = bytearray()
+    for s in id2str:
+        vocab_off_arr += struct.pack('<I', len(vocab_str))
+        vocab_str += s.encode('utf-8')
+    vocab_off_arr += struct.pack('<I', len(vocab_str))
+
+    vocab_off = blob.add(bytes(vocab_off_arr))
+    vocab_str_off = blob.add(bytes(vocab_str))
+    merges_off = blob.add(b''.join(struct.pack('<III', a, b, c) for a, b, c in pairs))
+
+    special_off_arr = bytearray()
+    special_str = bytearray()
+    for sid, s, is_special in specials:
+        special_off_arr += struct.pack('<III', sid, len(special_str), is_special)
+        special_str += s.encode('utf-8') + b'\0'
+    special_off = blob.add(bytes(special_off_arr))
+    special_str_off = blob.add(bytes(special_str))
+
+    stage1_off = blob.add(stage1)
+    stage2_off = blob.add(stage2)
+    ascii_off = blob.add(ascii_tbl)
+    byte_id_off = blob.add(struct.pack('<256I', *byte_id))
+    byte_cp_off = blob.add(struct.pack('<256I', *byte_cp))
+
+    total = len(blob.buf)
+    while len(blob.buf) % 4:
+        blob.buf += b'\0'
+    blob.header([MAGIC, VERSION, len(id2str), vocab_off, vocab_str_off, len(pairs),
+                 merges_off, len(specials), special_off, special_str_off, stage1_off,
+                 n_blocks, stage2_off, ascii_off, byte_id_off, byte_cp_off, max_id,
+                 len(blob.buf), 0 if not m.get('ignore_merges') else 1, 0, 0, 0, 0, 0])
+    with open(OUT, 'wb') as f:
+        f.write(blob.buf)
+    print(f'wrote {OUT}: {len(blob.buf)} bytes, vocab={len(id2str)} merges={len(pairs)} '
+          f'specials={len(specials)} stage2_blocks={n_blocks}', file=sys.stderr)
+
+
+if __name__ == '__main__':
+    main()
+#!/usr/bin/env python3
+"""Differential verifier: C tokenizer vs the reference tokenizers (Rust).
+
+Feeds strings to `lfm-tok batch` over the binary protocol and compares
+both the produced ids and the pre-tokenizer piece strings.
+"""
+import json
+import random
+import struct
+import subprocess
+import sys
+import unicodedata
+
+BIN = '/home/devansh/tokenizer/src/lfm-tok'
+MODEL = '/home/devansh/tokenizer/model/tokenizer.json'
+MAX_FAIL_SHOW = 10
+
+
+def run_batch(strings):
+    payload = struct.pack('<I', len(strings))
+    for s in strings:
+        b = s.encode('utf-8')
+        payload += struct.pack('<I', len(b)) + b
+    out = subprocess.run([BIN, 'batch'], input=payload, stdout=subprocess.PIPE,
+                         check=True).stdout
+    res = []
+    off = 0
+    for _ in strings:
+        (n_ids,) = struct.unpack_from('<I', out, off)
+        off += 4
+        ids = list(struct.unpack_from('<%dI' % n_ids, out, off))
+        off += 4 * n_ids
+        (dec_len,) = struct.unpack_from('<I', out, off)
+        off += 4
+        dec = out[off:off + dec_len]
+        off += dec_len
+        (n_pieces,) = struct.unpack_from('<I', out, off)
+        off += 4
+        pieces = []
+        for _ in range(n_pieces):
+            (plen,) = struct.unpack_from('<I', out, off)
+            off += 4
+            pieces.append(out[off:off + plen].decode('utf-8', 'surrogateescape'))
+            off += plen
+        res.append((ids, dec, pieces))
+    assert off == len(out), 'protocol desync'
+    return res
+
+
+def main():
+    from tokenizers import Tokenizer
+    tok = Tokenizer.from_file(MODEL)
+
+    cases = []
+
+    # 1. regex / BPE edge cases
+    cases += ["", "a", " ", "\n", "\r\n", "  \n  ", " \n", "\n ", "a  b", "a   b",
+              "it's", "IT'S", "don't", "I'm", "they're", "you'll", "we've", "I'd",
+              "abc123def", "123456789", "１２３", "٣٤٥٦", "hello\r\nworld", "  foo  ",
+              "/* comment */", "fn(main) { return 1; }", "<|im_start|>hi",
+              "hi<|im_end|>", "<|startoftext|>", "x\n\n\ny", "\t\t\t", "\x00\x01\x02",
+              "\u00a0", "a\u00a0b", "e\u0301", "\u0301", " \u0301a", "🙂🙂", "東京",
+              "مرحبا بالعالم", "नमस्ते दुनिया", "Привет, мир!", "ĊĠč", "'''", "''",
+              "1.5", "1,000,000", "-42", "3.14159e10"]
+
+    # 2. real files
+    for path in ['/home/devansh/tokenizer/model/chat_template.jinja',
+                 '/usr/share/common-licenses/GPL-3',
+                 '/home/devansh/tokenizer/gen_tables.py',
+                 '/home/devansh/tokenizer/src/lfm_tok.c']:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            cases.append(f.read())
+
+    # 3. random unicode fuzz
+    rng = random.Random(1234)
+    alphabet = ('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+                " .,;:!?'\"()[]{}<>/\\|-_=+*&^%$#@~`\t\r\n"
+                'éüñÅß東京は日本語مرحباहिन्दी한국어Кириллица'
+                '\u0301\u200b\u200d\u00a0\u2028\u2029\u3000\ufe0f🙂🚀')
+    for _ in range(60000):
+        n = rng.randint(0, 60)
+        cases.append(''.join(rng.choice(alphabet) for _ in range(n)))
+
+    # 4. random codepoints (valid UTF-8, no surrogates)
+    for _ in range(20000):
+        cps = []
+        for _ in range(rng.randint(1, 16)):
+            while True:
+                cp = rng.randint(1, 0x10FFFF)
+                if not 0xD800 <= cp <= 0xDFFF:
+                    break
+            cps.append(cp)
+        cases.append(''.join(map(chr, cps)))
+
+    # 4b. random ASCII control/whitespace mixtures
+    ctrl = ' \t\r\n\v\f' + ''.join(chr(c) for c in range(0, 32)) + '\x7f'
+    for _ in range(5000):
+        cases.append(''.join(rng.choice(ctrl) for _ in range(rng.randint(1, 30))))
+
+    # 5. long pathological runs
+    cases += [' ' * 1000, '\n' * 1000, 'a' * 5000, '1' * 5000, '.' * 3000,
+              '\t \n' * 500, 'ab ' * 2000]
+
+    # dedupe, keep order
+    seen = set()
+    uniq = []
+    for c in cases:
+        if c not in seen:
+            seen.add(c)
+            uniq.append(c)
+
+    results = run_batch(uniq)
+    fails = 0
+    for s, (ids, dec, pieces) in zip(uniq, results):
+        ref = tok.encode(s, add_special_tokens=False)
+        ref_pieces = [p for p, _ in tok.pre_tokenizer.pre_tokenize_str(s)]
+        ref_dec = tok.decode(ref.ids, skip_special_tokens=True).encode()
+        if ids != ref.ids or pieces != ref_pieces or dec != ref_dec:
+            fails += 1
+            if fails <= MAX_FAIL_SHOW:
+                print(f'FAIL {s[:80]!r}')
+                if dec != ref_dec:
+                    print(f'  decode differ: got {dec!r} want {ref_dec!r}')
+                if ids != ref.ids:
+                    for i, (a, b) in enumerate(zip(ids, ref.ids)):
+                        if a != b:
+                            print(f'  ids differ at {i}: got {a} want {b}')
+                            print(f'  got  {ids[max(0, i-3):i+5]}')
+                            print(f'  want {ref.ids[max(0, i-3):i+5]}')
+                            break
+                    else:
+                        print(f'  length: got {len(ids)} want {len(ref.ids)}')
+                if pieces != ref_pieces:
+                    for i, (a, b) in enumerate(zip(pieces, ref_pieces)):
+                        if a != b:
+                            print(f'  piece differ at {i}: got {a!r} want {b!r}')
+                            break
+                    else:
+                        print(f'  piece count: got {len(pieces)} want {len(ref_pieces)}')
+
+    print(f'{len(uniq)} cases, {fails} failures')
+    sys.exit(1 if fails else 0)
+
+
+if __name__ == '__main__':
+    main()

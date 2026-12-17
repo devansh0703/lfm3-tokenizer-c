@@ -4,12 +4,14 @@
 Takes the reference pre-tokenizer's pieces of a file (raw slices of the
 original text), then encodes each piece independently with both pipelines.
 """
+import os
 import struct
 import subprocess
 import sys
 
-BIN = '/home/devansh/tokenizer/src/lfm-tok'
-MODEL = '/home/devansh/tokenizer/model/tokenizer.json'
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.environ.get('LFM_TOK_BIN', os.path.join(ROOT, 'build', 'lfm-tok'))
+MODEL = os.environ.get('LFM_MODEL', os.path.join(ROOT, 'model', 'tokenizer.json'))
 
 
 def run_batch(strings):
@@ -44,8 +46,7 @@ def main():
     path = sys.argv[1]
     with open(path, encoding='utf-8', errors='replace') as f:
         text = f.read()
-    added = [t['content'] for t in __import__('json').load(
-        open('/home/devansh/tokenizer/model/tokenizer.json'))['added_tokens']]
+    added = [t['content'] for t in json.load(open(MODEL))['added_tokens']]
     pieces = []
     for p, (s, e) in tok.pre_tokenizer.pre_tokenize_str(text):
         raw = text[s:e]
