@@ -53,34 +53,42 @@ Both sides are the **native core only** - the Rust column comes from
 ### On the HF tokbench corpora
 
 `huggingface/tokbench-corpora` is the corpus set behind HuggingFace's own
-tokenizer benchmark. 400 KB per corpus (weighted total over 24 corpora):
+tokenizer benchmark. 400 KB per corpus, median of 5 runs:
 
-| Corpus group | C | Rust core | Speedup |
-|---|---|---|---|
-| english | 139.7 MB/s | 3.45 MB/s | 40.4x |
-| chat templates (chatml/deepseek/llama3/mistral) | 103-174 MB/s | 3.6-3.9 MB/s | 28-46x |
-| math-latex | 135.5 MB/s | 3.35 MB/s | 40.5x |
-| code (agentic-swe) | 135.6 MB/s | 3.71 MB/s | 36.6x |
-| non-Latin scripts (hindi/tamil/bengali) | 142-154 MB/s | 4.0-4.1 MB/s | 35-37x |
-| right-to-left (arabic/hebrew) | 66-69 MB/s | 3.5-4.1 MB/s | 17-19x |
-| CJK (chinese/japanese/korean) | 31-42 MB/s | 3.5-4.7 MB/s | 6.6-11.8x |
-| added-token corpora | 31-293 MB/s | 2.8-6.2 MB/s | 11-47x |
-| **weighted total (24 corpora)** | **74.8 MB/s (55.2 ns/tok)** | **3.91 MB/s (1054.7 ns/tok)** | **19.1x** |
+| corpus | C MB/s | Rust core MB/s | C ns/tok | Rust ns/tok | speedup |
+|---|---|---|---|---|---|
+| added-normalized-dense | 295.4 | 10.83 | 8.2 | 223.3 | 27.28x |
+| added-normalized-sparse | 260.2 | 9.67 | 13.1 | 354.0 | 26.92x |
+| added-special-dense | 30.3 | 4.84 | 61.4 | 385.0 | 6.27x |
+| added-special-sparse | 62.6 | 6.30 | 49.0 | 487.2 | 9.95x |
+| agentic-swe | 142.7 | 6.30 | 24.3 | 549.2 | 22.64x |
+| amharic | 66.0 | 7.17 | 41.1 | 377.8 | 9.20x |
+| arabic | 67.9 | 7.57 | 82.8 | 743.1 | 8.97x |
+| bengali | 141.3 | 6.87 | 31.9 | 656.7 | 20.58x |
+| chat-chatml | 161.0 | 6.41 | 30.4 | 763.1 | 25.12x |
+| chat-deepseek | 170.4 | 7.06 | 27.6 | 666.1 | 24.12x |
+| chat-llama3 | 149.8 | 7.02 | 31.1 | 663.5 | 21.35x |
+| chat-mistral | 172.5 | 6.75 | 27.8 | 710.4 | 25.54x |
+| chinese | 31.7 | 8.74 | 106.0 | 383.7 | 3.62x |
+| english | 139.2 | 6.27 | 31.1 | 691.0 | 22.19x |
+| georgian | 70.5 | 11.38 | 64.8 | 401.4 | 6.20x |
+| greek | 62.7 | 8.02 | 57.1 | 446.2 | 7.81x |
+| hebrew | 61.1 | 6.97 | 53.7 | 470.8 | 8.76x |
+| hindi | 141.6 | 6.43 | 34.7 | 765.3 | 22.03x |
+| japanese | 31.0 | 11.36 | 145.1 | 396.2 | 2.73x |
+| korean | 42.3 | 6.39 | 92.5 | 612.1 | 6.62x |
+| math-latex | 133.6 | 6.18 | 28.6 | 619.6 | 21.63x |
+| russian | 53.0 | 7.78 | 103.8 | 707.0 | 6.81x |
+| tamil | 155.8 | 7.48 | 30.8 | 640.9 | 20.83x |
+| thai | 55.4 | 8.90 | 112.5 | 700.0 | 6.22x |
+| **weighted total** | **74.6** | **7.32** | **55.3** | **564.2** | **10.19x** |
 
-Full per-corpus table: `bench/tokbench_results.txt`.
-Reproduce: `python3 tests/bench_tokbench.py`.
+Reproduce: `python3 tests/bench_tokbench.py` (needs `bench/rust_ref` built:
+`cargo build --release --manifest-path bench/rust_ref/Cargo.toml`).
 
-### On local corpora
-
-| Corpus | Rust core | C core | Speedup |
-|---|---|---|---|
-| corpus_english (35 KB) | 8.2 MB/s (553 ns/tok) | 202.2 MB/s (22.5 ns/tok) | 24.7x |
-| corpus_code (33 KB) | 6.0 MB/s (486 ns/tok) | 65.2 MB/s (45.1 ns/tok) | 10.9x |
-| corpus_mixed (92 KB) | 6.1 MB/s (580 ns/tok) | 122.7 MB/s (28.8 ns/tok) | 20.1x |
-| corpus_1mb (1.1 MB) | 6.3 MB/s (563 ns/tok) | 128.8 MB/s (27.4 ns/tok) | 20.4x |
-
-Median of 9 runs after a warmup. Worst cases are CJK scripts (multi-byte
-codepoints need per-codepoint classification) and code with many short pieces.
+Worst cases are CJK scripts (multi-byte codepoints need per-codepoint
+classification) and added-special corpora; Latin-script, Indic and chat
+templates are 20-27x.
 
 AVX2 is required for the fast path; a scalar SSE2 build still works and is
 ~2 ns/token slower.

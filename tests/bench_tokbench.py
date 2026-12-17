@@ -57,6 +57,18 @@ def bench_rust(tok, text):
     return times[len(times) // 2], len(enc.ids)
 
 
+RUST_REF = os.path.join(ROOT, 'bench', 'rust_ref', 'target', 'release', 'rust_ref')
+
+
+def bench_rust_core(path):
+    """Time the pure-Rust core (no Python) via the rust_ref harness."""
+    out = subprocess.run([RUST_REF, MODEL, path, str(REPS)], stdout=subprocess.PIPE,
+                         check=True, text=True).stdout
+    med = float(out.split('median=')[1].split('s')[0])
+    tokens = int(out.split('tokens=')[1].split()[0])
+    return med, tokens
+
+
 def main():
     from tokenizers import Tokenizer
     names = download_corpora()
@@ -76,7 +88,7 @@ def main():
         with open(tmp, 'wb') as f:
             f.write(raw)
         c_med, tokens, nbytes = bench_c(tmp)
-        r_med, r_tokens = bench_rust(tok, text)
+        r_med, r_tokens = bench_rust_core(tmp)
         assert tokens == r_tokens, (name, tokens, r_tokens)
         c_mbs = nbytes / c_med / 1e6
         r_mbs = nbytes / r_med / 1e6
