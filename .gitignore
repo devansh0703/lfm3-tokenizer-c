@@ -8,3 +8,4 @@ src/lfm-tok
 src/lfm-tok-avx2
 src/lfm-tok-scalar
 src/lfm-tok-asan
+bench/rust_ref/target/
